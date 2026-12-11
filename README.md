@@ -177,6 +177,35 @@ This information is meant for the contributors of the repository or builders who
 
 * This solution uses cdk_nag to prevent the solution being deployed when some components are not adhering to the best practices. If your changes resulted in cdk_nag error, fix them. Sometimes, the cdk_nag finding could be a false alarm which you can suppress.
 
+### Tests
+
+Backend, CDK stack and Lambda tests need Python 3.11 or later, like the analyzer container (unit tests always run; functional tests need Docker and start a local PostgreSQL with pgvector):
+
+```
+pip install -r requirements-dev.txt
+pytest --cov
+```
+
+Web UI tests:
+
+```
+cd webui
+npm install
+npm run test:ci
+```
+
+Both suites enforce 100% line and branch coverage.
+
+End-to-end tests run against a deployed stack and are skipped unless you opt in. They upload a public test video, wait for the analysis, and query the search API as a temporary user:
+
+```
+VUS_E2E=1 AWS_REGION=<region of the stack> pytest tests/e2e -m e2e
+```
+
+`tests/e2e/agentic/SCENARIOS.md` lists browser scenarios for an AI agent or a person to run against the web UI.
+
+The test video is the "Sintel" trailer, (c) copyright Blender Foundation | [durian.blender.org](https://durian.blender.org), licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). `tests/e2e/fetch_test_video.py` downloads it on first use and checks its SHA-256. It is not stored in this repository.
+
 
 ## License
 
