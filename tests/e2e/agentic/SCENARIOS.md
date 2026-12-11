@@ -11,9 +11,10 @@ reports PASS or FAIL per scenario with the page text or a screenshot as evidence
 2. Download the test video: `python tests/e2e/fetch_test_video.py`. It prints the local path.
    Video: "Sintel" trailer, (c) Blender Foundation | durian.blender.org, licensed CC BY 3.0. It is never committed.
 3. Create a temporary user with a known password and TOTP secret:
-   `python tests/e2e/agentic/make_user.py create` prints the username, password and TOTP secret as JSON.
-   `python tests/e2e/agentic/make_user.py code <secret>` prints the current 6-digit code.
-   Remove the user afterwards with `python tests/e2e/agentic/make_user.py delete <username>`.
+   `python tests/e2e/agentic/make_user.py create <file>` writes the username, password and TOTP secret as JSON
+   to a new file only you can read, for example `~/.vus-agentic-user.json`.
+   `python tests/e2e/agentic/make_user.py code <file>` prints the current 6-digit code.
+   Remove the user afterwards with `python tests/e2e/agentic/make_user.py delete <username>`, and delete the file.
 
 Use a video name unique to the run, for example `agentic-<random>-sintel.mp4`: copy the downloaded file
 to that name before uploading it.
