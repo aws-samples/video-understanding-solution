@@ -6,8 +6,20 @@ import boto3
 
 client = boto3.client("cognito-idp")
 
+# DescribeUserPool fields that UpdateUserPool accepts. The older EmailVerificationMessage,
+# EmailVerificationSubject and SmsVerificationMessage are left out: VerificationMessageTemplate
+# carries the same text. UserPoolTags is left out too: CloudFormation manages the tags, including
+# its reserved aws:cloudformation:* tags, and an update without them keeps them.
+UPDATABLE_SETTINGS = [
+    "Policies", "DeletionProtection", "LambdaConfig", "AutoVerifiedAttributes", "VerificationMessageTemplate",
+    "SmsAuthenticationMessage", "UserAttributeUpdateSettings", "MfaConfiguration", "DeviceConfiguration",
+    "EmailConfiguration", "SmsConfiguration", "AdminCreateUserConfig", "UserPoolAddOns",
+    "AccountRecoverySetting", "PoolName", "UserPoolTier",
+]
+
 def on_event(event, context):
-    print(event)
+    # The event carries the admin email address, so log only the request type.
+    print(f"Request type: {event['RequestType']}")
     request_type = event["RequestType"].lower()
     if request_type == "create":
         return on_create(event)
@@ -20,7 +32,7 @@ def on_event(event, context):
 
 def on_create(event):
     props = event["ResourceProperties"]
-    print(f"create new resource with {props=}")
+    print("Creating the admin user")
     
     user_pool = client.describe_user_pool(UserPoolId=props['user_pool_id'])['UserPool']
     
@@ -33,13 +45,10 @@ def on_create(event):
     user_pool['AdminCreateUserConfig']['InviteMessageTemplate']['EmailMessage'] = f"Hello {{username}}, welcome to video understanding solution. Your temporary password is {{####}}  The video understanding portal will be at {props['url']}"
     user_pool['AdminCreateUserConfig']['InviteMessageTemplate']['EmailSubject'] = 'Welcome to the video understanding solution'
     
-    response = client.update_user_pool(
-        UserPoolId=props['user_pool_id'],
-        Policies=user_pool["Policies"],
-        DeletionProtection=user_pool["DeletionProtection"],
-        MfaConfiguration=user_pool["MfaConfiguration"],
-        AdminCreateUserConfig=user_pool['AdminCreateUserConfig']
-    )
+    # UpdateUserPool resets every setting it is not given, such as threat protection and
+    # email verification, so pass back everything the stack configured.
+    settings = {key: user_pool[key] for key in UPDATABLE_SETTINGS if user_pool.get(key)}
+    response = client.update_user_pool(UserPoolId=props['user_pool_id'], **settings)
     
     response = client.admin_create_user(
         UserPoolId=props['user_pool_id'],
@@ -66,11 +75,15 @@ def on_update(event):
 
 def on_delete(event):
     props = event["ResourceProperties"]
-    print(f"delete resource with {props=}")
+    print("Deleting the admin user")
     
-    response = client.admin_delete_user(
-        UserPoolId=props['user_pool_id'],
-        Username=props['admin_email_address']
-    )
+    try:
+        client.admin_delete_user(
+            UserPoolId=props['user_pool_id'],
+            Username=props['admin_email_address']
+        )
+    except (client.exceptions.UserNotFoundException, client.exceptions.ResourceNotFoundException):
+        # Already gone (deleted by hand, or with the pool), so there is nothing left to delete.
+        print("The admin user was already deleted")
 
     return {"PhysicalResourceId": None}

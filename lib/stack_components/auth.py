@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Cognito user pool, client, identity pool and the web UI role."""
 from aws_cdk import (
     aws_iam as _iam,
@@ -15,6 +18,7 @@ def create_auth(
     self,
     construct_id,
     aws_region,
+    bedrock_invoke_statements,
     video_bucket_s3,
 ):
     """Cognito user pool, client, identity pool and the web UI role."""
@@ -43,7 +47,8 @@ def create_auth(
             require_symbols=True,
             temp_password_validity=Duration.days(3)
         ),
-         advanced_security_mode=_cognito.AdvancedSecurityMode.ENFORCED
+        feature_plan=_cognito.FeaturePlan.PLUS,
+        standard_threat_protection_mode=_cognito.StandardThreatProtectionMode.FULL_FUNCTION
     )
 
     # Cognito User Pool Client
@@ -82,15 +87,15 @@ def create_auth(
          inline_policies={
             "WebUIPolicy": _iam.PolicyDocument(
                 statements=[
+                    *bedrock_invoke_statements(["bedrock:InvokeModelWithResponseStream", "bedrock:InvokeModel"]),
+                    # Listing is a bucket action and reading an object action, so each gets only its own ARNs.
                     _iam.PolicyStatement(
-                        actions=["bedrock:InvokeModelWithResponseStream", "bedrock:InvokeModel"],
-                        resources=[f"arn:aws:bedrock:{aws_region}::foundation-model/*"],
-                        effect=_iam.Effect.ALLOW,
+                        actions=["s3:ListBucket"],
+                        resources=[f"arn:aws:s3:::{video_bucket_s3.bucket_name}"]
                     ),
                     _iam.PolicyStatement(
-                        actions=["s3:GetObject", "s3:ListBucket"], 
+                        actions=["s3:GetObject"],
                         resources=[
-                            f"arn:aws:s3:::{video_bucket_s3.bucket_name}", 
                             f"arn:aws:s3:::{video_bucket_s3.bucket_name}/{raw_folder}/*",
                             f"arn:aws:s3:::{video_bucket_s3.bucket_name}/{video_script_folder}/*",
                             f"arn:aws:s3:::{video_bucket_s3.bucket_name}/{video_caption_folder}/*",

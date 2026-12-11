@@ -1,8 +1,8 @@
-boto3>=1.35.84
-awscli>=1.36.25
-botocore>=1.35.84
-psycopg2-binary>=2.9.9
-SQLAlchemy>=2.0.31
-pgvector>=0.3.2
-opencv-python>=4.10.0.84
-pillow>=10.4.0
+boto3>=1.35.84,<2
+awscli>=1.36.25,<2
+botocore>=1.35.84,<2
+psycopg2-binary>=2.9.9,<3
+SQLAlchemy>=2.0.31,<3
+pgvector>=0.3.2,<0.6
+opencv-python>=4.10.0.84,<6
+pillow>=10.4.0,<14

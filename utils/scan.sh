@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
 
 python3 -m pip install bandit
 bandit -r . -o banditreport.txt -f txt --exclude "./cdk.out/,./webui/node_modules/,./venv/"

@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Video preprocessing: Rekognition labels, Transcribe output and frame-level VQA with Amazon Bedrock."""
 import os, time, json, copy, re, io
 from abc import ABC, abstractmethod
@@ -12,16 +15,60 @@ import cv2
 from PIL import Image
 
 from findings import CelebrityFinding, FaceFinding, ObjectFinding
-from settings import (
-    ssm, ssm_parameter_name, bucket_name, frame_interval, video_s3_path,
-    label_detection_job_id, label_detection_enabled, transcription_job_name, transcription_enabled,
-)
+from settings import ssm, ssm_parameter_name, label_detection_enabled, transcription_enabled
+
+
+class FrameFailed:
+    """The result of a frame whose worker raised."""
+    def __init__(self, error):
+        self.error = error
+
+
+# Errors that every frame would hit (no model access, a missing permission, bad credentials).
+SYSTEMIC_ERROR_CODES = {"AccessDeniedException", "AccessDenied", "UnrecognizedClientException", "ExpiredTokenException"}
+# With this many frames all failing, the cause is not the frames themselves.
+MIN_FRAMES_FOR_SYSTEMIC_FAILURE = 3
+
+
+def skip_failed_frame(worker):
+    """Wrap a per-frame worker so that one bad frame is logged and skipped instead of failing the whole video."""
+    def run(frame):
+        try:
+            return worker(frame)
+        except Exception as error:
+            logging.exception("Skipping a frame after an error")
+            return FrameFailed(error)
+    return run
+
+
+def _is_systemic(error):
+    response = getattr(error, "response", None)
+    if not isinstance(response, dict):
+        return False
+    return (response.get("Error") or {}).get("Code") in SYSTEMIC_ERROR_CODES
+
+
+def process_frames(executor, worker, frames, what, required=True):
+    """Run worker on every frame, skipping frames that fail. If every frame fails and the cause is not the
+    frames (an access error, or several frames all failing), a required step stops the analysis instead of
+    reporting success with nothing extracted, and an optional step logs it and the analysis goes on.
+    One or two frames that fail on their own are only skipped."""
+    results = list(executor.map(skip_failed_frame(worker), frames))
+    failures = [result for result in results if isinstance(result, FrameFailed)]
+    if results and len(failures) == len(results) and (
+            len(results) >= MIN_FRAMES_FOR_SYSTEMIC_FAILURE or all(_is_systemic(f.error) for f in failures)):
+        message = f"{what} failed for all {len(results)} frames; see the errors logged above"
+        if required:
+            raise RuntimeError(message)
+        logging.error("%s. Continuing without it.", message)
+    return results
 
 
 class VideoPreprocessor(ABC):
     s3_client = boto3.client("s3")
     transcribe_client = boto3.client("transcribe")
-    rekognition_client = boto3.client("rekognition")
+    # Many frames are sent at once, so let the client back off and retry when Rekognition throttles.
+    rekognition_client = boto3.client("rekognition", config=Config(retries={"max_attempts": 10, "mode": "adaptive"}))
     bedrock_agent_client = boto3.client('bedrock-agent')
     
     def __init__(self, 
@@ -55,9 +102,9 @@ class VideoPreprocessor(ABC):
         self.frame_bytes: list[list[Union[int, bytes]]] = []
         self.person_frame_bytes: list[list[Union[int, bytes]]] = []
         self.parallel_degree = os.cpu_count()
-        self.visual_extraction_prompt_id: string = ""
-        self.visual_extraction_prompt_variant_name: string = ""
-        self.visual_extraction_prompt_version: string = ""
+        self.visual_extraction_prompt_id: str = ""
+        self.visual_extraction_prompt_variant_name: str = ""
+        self.visual_extraction_prompt_version: str = ""
         self.visual_extraction_prompt_template: dict = {}
     
     @abstractmethod
@@ -98,6 +145,7 @@ class VideoPreprocessor(ABC):
         while(job_status == 'IN_PROGRESS' or job_status == "QUEUED"):
             time.sleep(5)
             get_transcription = self.transcribe_client.get_transcription_job(TranscriptionJobName=self.transcription_job_name)
+            job_status = get_transcription["TranscriptionJob"]["TranscriptionJobStatus"]
     
     def extract_visual_objects(self, get_object_detection_result: dict):
         person_timestamps_seconds: list(int) = []
@@ -124,7 +172,7 @@ class VideoPreprocessor(ABC):
             if object_name == "Text":
                 self.text_timestamps_millis.append(timestamp_millis)
 
-            if (object_name not in objects_at_this_timestamp):
+            if object_name not in [object_finding.label for object_finding in objects_at_this_timestamp]:
                 # Append the object name to the list of objects for timestamp second
                 object_finding = ObjectFinding(label=object_name, confidence_score=confidence)
                 objects_at_this_timestamp.append(object_finding)
@@ -149,7 +197,8 @@ class VideoPreprocessor(ABC):
             get_object_detection_result: dict = self.rekognition_client.get_label_detection(
                 JobId=self.label_detection_job_id,
                 MaxResults=1000,
-                NextToken=get_object_detection_result["NextToken"]
+                NextToken=get_object_detection_result["NextToken"],
+                SortBy='TIMESTAMP'  # the default is NAME, which would reorder the later pages
             )
             self.extract_visual_objects(get_object_detection_result)
 
@@ -184,13 +233,14 @@ class VideoPreprocessor(ABC):
         unrecognized_faces: list[dict] = recognize_celebrity_response["UnrecognizedFaces"]
         
         # Parse Rekognition celebrity detection data and add to dictionary as appropriate
-        if len(celebrity_findings) > 0:
-            if timestamp_millis not in self.celebrities: self.celebrities[timestamp_millis] = []
-            celebrity_finding_dict: dict
-            for celebrity_finding_dict in celebrity_findings:
-                if int(celebrity_finding_dict["MatchConfidence"]) < CelebrityFinding.celebrity_match_confidence_threshold: continue
-                celebrity_finding = CelebrityFinding(celebrity_finding_dict)
-                self.celebrities[timestamp_millis].append(celebrity_finding)
+        # Keep only the matches above the threshold, and no entry at all when none is, so the
+        # timeline gets no empty "Celebrities:" line.
+        confident_celebrities = [
+            CelebrityFinding(celebrity_finding_dict) for celebrity_finding_dict in celebrity_findings
+            if int(celebrity_finding_dict["MatchConfidence"]) >= CelebrityFinding.celebrity_match_confidence_threshold
+        ]
+        if confident_celebrities:
+            self.celebrities.setdefault(timestamp_millis, []).extend(confident_celebrities)
 
         # Only call the detect face APU if there are other faces beside the recognized celebrity in this frame
         # This also applies when there is 0 celebrity detected, but there are more faces in the frame.
@@ -201,7 +251,7 @@ class VideoPreprocessor(ABC):
 
         if len(face_findings) == 0: return None
 
-        if timestamp_millis not in self.faces: self.faces[timestamp_millis] = []
+        faces_at_this_timestamp = list(self.faces.get(timestamp_millis, []))
         face_finding_dict: dict
         for face_finding_dict in face_findings:
             if int(face_finding_dict["Confidence"]) < FaceFinding.face_detection_confidence_threshold : continue
@@ -217,21 +267,27 @@ class VideoPreprocessor(ABC):
             # Only add if the face is not found in the celebrity list
             if not face_found_in_celebrities_list:
                 # Only add if there is no other face with similar age range at the same millisecond.
-                if not face_finding.is_duplicate(self.faces[timestamp_millis]):
-                    self.faces[timestamp_millis].append(face_finding)
+                if not face_finding.is_duplicate(faces_at_this_timestamp):
+                    faces_at_this_timestamp.append(face_finding)
+
+        # No entry when every face was filtered out, so the timeline gets no empty "Faces:" line.
+        if faces_at_this_timestamp:
+            self.faces[timestamp_millis] = faces_at_this_timestamp
 
     def detect_faces_and_celebrities(self):
         if len(self.person_timestamps_millis) == 0:
             logging.warning("detect_faces_and_celebrities may be called before objects detection, which caused 0 'person' result")
         
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.parallel_degree*15) as executor:
-            executor.map(self._detect_faces_and_celebrities_at_timestamp, self.person_frame_bytes)
+            process_frames(executor, self._detect_faces_and_celebrities_at_timestamp, self.person_frame_bytes, "Face and celebrity detection",
+                           required=False)
 
     def _extract_frame(self, timestamp_millis):
         logging.info(f"Extracting frame at timestamp: {timestamp_millis}")
         video = self.load_video(self.video_filename)
         video.set(cv2.CAP_PROP_POS_MSEC, int(timestamp_millis))
         success, frame = video.read()
+        video.release()
         if success:
             # Resize frame to 512 x 512 px
             dim = self.frame_dim_for_vqa
@@ -241,12 +297,12 @@ class VideoPreprocessor(ABC):
             except:
                 return None
         
-            image_pil = Image.fromarray(frame)
+            image_pil = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))  # OpenCV frames are BGR
             io_stream = io.BytesIO()
             image_pil.save(io_stream, format='JPEG')
             image = io_stream.getvalue()
             return [timestamp_millis, image]
-        del video
+        return None
 
     def extract_frames(self):
         # Create a list containing milliseconds where frame should be extracted from the video, according to the interval.
@@ -304,7 +360,7 @@ class VideoPreprocessor(ABC):
         try:
             vqa_response = self.call_vqa(image_data=image)
         except Exception as e:
-            logging(f"Error in extracting information for frame at timestamp: {timestamp_millis}")
+            logging.error(f"Error in extracting information for frame at timestamp: {timestamp_millis}")
             logging.error(e)
             raise e
 
@@ -323,7 +379,7 @@ class VideoPreprocessor(ABC):
 
     def extract_scenes_from_vqa(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.parallel_degree*15) as executor:
-            executor.map(self._extract_scene_from_vqa, self.frame_bytes)
+            process_frames(executor, self._extract_scene_from_vqa, self.frame_bytes, "Scene extraction")
     
     def wait_for_dependencies(self):
         if label_detection_enabled:
@@ -369,12 +425,9 @@ class VideoPreprocessorBedrockVQA(VideoPreprocessor):
         )
 
         self.vqa_model_name = vqa_model_name
-        self.inferenceConfig = {  
-            "maxTokens": 2500,
-            "temperature": 0
-        }
-        self.additionalModelRequestFields = {
-            "top_k": 1
+        # Current Claude models choose their own sampling; they reject temperature, top_p and top_k.
+        self.inferenceConfig = {
+            "maxTokens": 2500
         }
     
     def call_vqa(self, image_data: bytes) -> str:
@@ -395,9 +448,9 @@ class VideoPreprocessorBedrockVQA(VideoPreprocessor):
             try:
                 bedrock_response = self.bedrock_client.converse(
                     modelId=self.vqa_model_name,
+                    system=self.visual_extraction_prompt_template['chat'].get('system', []),
                     messages=messages,
-                    inferenceConfig=self.inferenceConfig,
-                    additionalModelRequestFields=self.additionalModelRequestFields
+                    inferenceConfig=self.inferenceConfig
                 )
                 call_done = True
             except self.bedrock_client.exceptions.ThrottlingException as e:
@@ -408,5 +461,6 @@ class VideoPreprocessorBedrockVQA(VideoPreprocessor):
                 raise e
 
         del messages
-        response: str = bedrock_response['output']['message']['content'][0]['text']
+        # Current Claude models can return a reasoning block before the answer, so join the text blocks.
+        response: str = "".join(c["text"] for c in bedrock_response['output']['message']['content'] if "text" in c)
         return response

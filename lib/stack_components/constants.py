@@ -1,12 +1,18 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Model IDs, folder names and other settings shared by the stack modules."""
 import os
 
-model_id = "anthropic.claude-3-sonnet-20240229-v1:0"
-vqa_model_id = "anthropic.claude-3-haiku-20240307-v1:0"
+model_id = "us.anthropic.claude-sonnet-5-5"
+vqa_model_id = "us.anthropic.claude-haiku-5-5"
 frame_interval = "1000" # milliseconds
-fast_model_id = "anthropic.claude-3-haiku-20240307-v1:0"
-balanced_model_id = "anthropic.claude-3-sonnet-20240229-v1:0"
+fast_model_id = "us.anthropic.claude-haiku-5-5"
+balanced_model_id = "us.anthropic.claude-sonnet-5-5"
 embedding_model_id = "cohere.embed-multilingual-v3"
+# Regions the "us." Claude inference profiles above may route requests to: every US commercial region, since a "us." inference profile routes only within the US and AWS can add
+# regions to a profile. Listing them keeps the model ARNs free of a region wildcard.
+inference_profile_regions = ["us-east-1", "us-east-2", "us-west-1", "us-west-2"]
 raw_folder = "source"
 summary_folder = "summary"
 video_script_folder = "video_timeline"

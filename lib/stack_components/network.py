@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """VPC with public, private-with-egress and isolated subnets."""
 from aws_cdk import (
     aws_ec2 as _ec2,

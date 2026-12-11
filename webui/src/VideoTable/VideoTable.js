@@ -1,5 +1,7 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: MIT-0
+
 import React, { Component, useState } from 'react';
-import { Buffer } from "buffer";
 import Accordion from 'react-bootstrap/Accordion';
 import Collapse from 'react-bootstrap/Collapse';
 import Button from 'react-bootstrap/Button';
@@ -21,6 +23,9 @@ import Col from 'react-bootstrap/Col';
 import './VideoTable.css';
 import "react-datepicker/dist/react-datepicker.css";
 
+// Current Claude models can return a thinking block before the answer, so join the text blocks.
+const answerText = (response) => JSON.parse(new TextDecoder().decode(response.body)).content.filter((c) => c.type === "text").map((c) => c.text).join("")
+
 export class VideoTable extends Component {
   constructor(props) {
     super(props);
@@ -33,6 +38,7 @@ export class VideoTable extends Component {
       pages: {},
       firstFetch: false,
       pageLoading: false,
+      searchError: null,
       searchByNameText: "",
       searchByStartDate: null,
       searchByEndDate: null,
@@ -78,33 +84,58 @@ export class VideoTable extends Component {
     // Construct filter
     var params = `?page=${page.toString()}&`
     if(this.state.searchByNameText != ""){
-      params += `videoNameContains=${encodeURI(this.state.searchByNameText)}&`
+      params += `videoNameContains=${encodeURIComponent(this.state.searchByNameText)}&`
     }
-    if(this.state.searchByStartDate != null && this.state.searchByStartDate != null ){
-      const startDateString = this.state.searchByStartDate.toISOString()
-      const endDateString = this.state.searchByEndDate.toISOString()
-      params += `uploadedBetween=${encodeURI(startDateString + "|" + endDateString)}&`
+    if(this.state.searchByStartDate != null || this.state.searchByEndDate != null ){
+      // With only one date picked, the range is open on the other side.
+      const startDateString = (this.state.searchByStartDate ?? new Date(0)).toISOString()
+      // The picker gives midnight at the start of the end day, so include that whole day. With no end date
+      // there is no upper limit (the server's range needs one, so it gets the latest time it accepts).
+      let endDateString = "9999-12-31T23:59:59.999Z"
+      if (this.state.searchByEndDate != null) {
+        const endOfEndDay = new Date(this.state.searchByEndDate)
+        endOfEndDay.setHours(23, 59, 59, 999)
+        endDateString = endOfEndDay.toISOString()
+      }
+      params += `uploadedBetween=${encodeURIComponent(startDateString + "|" + endDateString)}&`
     }
     if(this.state.searchByAboutText != ""){
-      params += `about=${encodeURI(this.state.searchByAboutText)}`
+      params += `about=${encodeURIComponent(this.state.searchByAboutText)}`
     }
 
     // Call API Gateway to fetch the video names
     var ts = await this.cognitoTs;
 
-    const response = await fetch(`${this.restApiUrl}/${this.videosApiResource}${params}`, {
-      method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': ts.idToken.toString(),
+    var responseBody
+    try {
+      const response = await fetch(`${this.restApiUrl}/${this.videosApiResource}${params}`, {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': ts.idToken.toString(),
+        }
+      })
+      if ([400, 429, 502, 503].includes(response.status)) {
+        // The search function explains these in its JSON body; show that rather than a guess.
+        let message = null
+        try { message = (await response.json()).message } catch (e) { /* not JSON */ }
+        const fallback = [429, 503].includes(response.status) ? "Search is busy. Please try again in a moment." : "Search failed. Please try again later."
+        responseBody = {videos: []}
+        this.setState({searchError: (typeof message === 'string' && message) || fallback})
+      } else {
+        if (!response.ok) throw new Error(`Video search failed with HTTP ${response.status}`)
+        responseBody = await(response.json())
+        this.setState({searchError: null})
       }
-    })
-
-    const responseBody = await(response.json())
-
-    this.setState({
-      pageLoading: false
-    })
+    } catch (err) {
+      console.error(err)
+      responseBody = {videos: []}
+      this.setState({searchError: "Could not load videos. Please try again, or sign out and sign in again."})
+    } finally {
+      this.setState({
+        pageLoading: false
+      })
+    }
     
     if(responseBody.videos.length == 0) return [videos, this.state.pages];
 
@@ -266,7 +297,13 @@ export class VideoTable extends Component {
       this.setState({videos: this.state.videos})
 
       const findPartText = event.target.value
-      const part = await this.handleFindPart(video.index, findPartText)
+      var part
+      try {
+        part = await this.handleFindPart(video.index, findPartText)
+      } catch (err) {
+        console.error(err)
+        part = {error: 500}
+      }
       if("error" in part){
         video.findPartResult = "Part not found"
         video.findPartWaiting = false
@@ -314,18 +351,24 @@ export class VideoTable extends Component {
         anthropic_version: "bedrock-2023-05-31",    
         system: systemPrompt,
         messages: [
-            { role: "user", content: prompt},
-            { role: "assistant", content: "Here is my JSON only answer:"}
+            { role: "user", content: prompt}
         ],
-        temperature: 0.1,
-        max_tokens: 50
-      }), 
-      modelId: this.balancedModelId, 
+        // Current models often explain the scene before the JSON, so leave room for that text.
+        max_tokens: 1000
+      }),
+      modelId: this.balancedModelId,
       contentType: "application/json",
       accept: "application/json"
     };
     const response = await this.bedrockClient.send(new InvokeModelCommand(input));
-    const part = JSON.parse(JSON.parse(new TextDecoder().decode(response.body)).content[0].text.trim())
+    // Current Claude models do not accept a prefilled answer, so take the last JSON object out of the reply text.
+    const answer = answerText(response)
+    // The answer is the last object. Without a numeric start and stop, the part was not found.
+    const isSecond = (value) => value !== null && value !== "" && Number.isFinite(Number(value))
+    const jsonMatches = answer.match(/\{[^{}]*\}/g)
+    let part = null
+    try { part = jsonMatches ? JSON.parse(jsonMatches[jsonMatches.length - 1]) : null } catch (err) { part = null }
+    if (!part || !isSecond(part.start) || !isSecond(part.stop)) part = {error: 404}
 
     return part
   }
@@ -358,12 +401,15 @@ export class VideoTable extends Component {
     // The last scenario mentioned above may happen during the transition of <5000 characters to >5000 characters for the history
     if (video.chatLength <= this.maxCharactersForChat || video.chatSummary == ""){ 
       for (const i in video.chats){
+        if (video.chats[i].status) continue
         if (video.chats[i].actor == "You"){
           chatPrompt += "\nUser: " + video.chats[i].text
         }else{
           chatPrompt += "\nYou: " + video.chats[i].text
         }
       }
+      // Without an assistant prefill the model needs a cue for its turn, or it may continue the "You:" format.
+      chatPrompt += "\n\nAnswer the last User message above directly, without a \"You:\" label.\n"
     }else{ // If the chat history is too long, so that we include the summary of the chats + last chat only.
       chatPrompt += "You had a conversation with a user about that video as summarized below.\n"
       chatPrompt += `<ChatSummary>\n${video.chatSummary}\n</ChatSummary>\n`
@@ -379,10 +425,8 @@ export class VideoTable extends Component {
         anthropic_version: "bedrock-2023-05-31",    
         system: systemPrompt,
         messages: [
-            { role: "user", content: prompt},
-            { role: "assistant", content: "Here is my succinct answer:"}
+            { role: "user", content: prompt}
         ],
-        temperature: 0.1,
         max_tokens: 1000,
         stop_sequences: ["\nUser:"]
       }), 
@@ -396,10 +440,14 @@ export class VideoTable extends Component {
   }
 
   async retrieveAnswerForLongVideo(video, systemPrompt){
-    const numberOfFragments = parseInt(video.videoScript.length/this.maxCharactersForVideoScript) + 1
+    const numberOfFragments = Math.max(1, Math.ceil(video.videoScript.length/this.maxCharactersForVideoScript))
+
+    // Take the conversation as it is now, so the status message below is not sent to the model as part of it.
+    const chats = video.chats.slice()
+    const question = chats[chats.length - 1].text
 
     const estimatedTime = (numberOfFragments * 25/60).toFixed(1) // Assuming one LLM call is 25 seconds.
-    await this.displayNewBotAnswer(video, `Long video is detected. Estimated answer time is ${estimatedTime} minutes or sooner.`)
+    await this.displayNewBotAnswer(video, `Long video is detected. Estimated answer time is ${estimatedTime} minutes or sooner.`, true)
 
     var [currentFragment, rollingAnswer] = [1,""]
     // For every video fragment, try to find the answer to the question, if and not found just write partial answer and go to next iteration.
@@ -433,11 +481,12 @@ export class VideoTable extends Component {
       if (video.chatLength <= this.maxCharactersForChat || video.chatSummary == ""){ 
         chatPrompt += "You had a conversation with a user as below. Your previous answers may be based on the knowledge of the whole video timeline, not only part of it.\n"
         chatPrompt += "<ChatSummary>\n"
-        for (const i in video.chats){
-          if (video.chats[i].actor == "You"){
-            chatPrompt += `\nUser: ${video.chats[i].text}`
+        for (const i in chats){
+          if (chats[i].status) continue
+          if (chats[i].actor == "You"){
+            chatPrompt += `\nUser: ${chats[i].text}`
           }else{
-            chatPrompt += `\nYou: ${video.chats[i].text}`
+            chatPrompt += `\nYou: ${chats[i].text}`
           }
         }
         chatPrompt += "\n</ChatSummary>\n\n"
@@ -445,7 +494,7 @@ export class VideoTable extends Component {
         chatPrompt += "You had a conversation with a user as summarized below. Your previous answers may be based on the knowledge of the whole video timeline, not only part of it.\n"
         chatPrompt += `<ChatSummary>\n${video.chatSummary}</ChatSummary>\n`
         chatPrompt += "Now the user comes back with a reply below.\n"
-        chatPrompt += `<Question>\n${video.chats[video.chats.length - 1].text}\n</Question>\n\n`
+        chatPrompt += `<Question>\n${question}\n</Question>\n\n`
       }
 
       // Add previous partial answer from previous parts of the videos to gather information so far
@@ -454,7 +503,7 @@ export class VideoTable extends Component {
         partialAnswerPrompt += `<PreviousPartialAnswer>\n${rollingAnswer}\n</PreviousPartialAnswer>\n\n`
       }
 
-      if (currentFragment == (numberOfFragments + 1)){
+      if (currentFragment == numberOfFragments){ // last part: ask for the final answer
         instructionPrompt += "Now, since there is no more video part left, provide your final answer directly without XML tag. Answer succinctly. Use well-formatted language and do not quote information from video timeline as is, unless asked."
       }else{
         instructionPrompt += "When answering the question, do not use XML tags and do not mention about video timeline, chat summary, or partial answer.\n"
@@ -471,10 +520,8 @@ export class VideoTable extends Component {
           anthropic_version: "bedrock-2023-05-31",    
           system: systemPrompt,
           messages: [
-              { role: "user", content: prompt},
-              { role: "assistant", content: "Here is my succinct answer:"}
+              { role: "user", content: prompt}
           ],
-          temperature: 0.1,
           max_tokens: 1000,
           stop_sequences: ["\nUser:"]
         }), 
@@ -483,7 +530,7 @@ export class VideoTable extends Component {
         accept: "application/json"
       };
       const response = await this.bedrockClient.send(new InvokeModelCommand(input)); 
-      rollingAnswer = JSON.parse(new TextDecoder().decode(response.body)).content[0].text
+      rollingAnswer = answerText(response)
 
       // When the answer is found without having to go through all video fragments, then break and make it as a final answer.
       if (rollingAnswer.includes("|BREAK|")) {
@@ -503,6 +550,7 @@ export class VideoTable extends Component {
     if(video.chats.length <= 0) return // Ignore if no chats are there
     if(video.chats[video.chats.length - 1].actor != "You") return // Ignore if last message was from bot
 
+    const question = video.chats[video.chats.length - 1]
     this.addChatWaitingSpinner(video)
 
     var systemPrompt = "You are an expert in analyzing video and you can answer questions about the video given the video timeline.\n"
@@ -519,36 +567,59 @@ export class VideoTable extends Component {
     systemPrompt += "Question: When did he smile?\n"
     systemPrompt += "Answer: He smiled at 5.5 and 7 second marks.\n"
 
-    if(video.videoScript.length < this.maxCharactersForSingleLLMCall){
-      await this.retrieveAnswerForShortVideo(video, systemPrompt) 
-    } else {
-      // Long video gets split into fragments for the video script. For each fragment, it goes to LLM to find the partial answer. 
-      await this.retrieveAnswerForLongVideo(video, systemPrompt)
+    try {
+      if(video.videoScript.length < this.maxCharactersForSingleLLMCall){
+        await this.retrieveAnswerForShortVideo(video, systemPrompt) 
+      } else {
+        // Long video gets split into fragments for the video script. For each fragment, it goes to LLM to find the partial answer. 
+        await this.retrieveAnswerForLongVideo(video, systemPrompt)
+      }
+    } catch (err) {
+      console.error(err)
+      // The question got no answer, so leave it out of the history too; otherwise the next prompt
+      // would hold two questions in a row and the model could answer the old one.
+      question.status = true
+      video.chatLength -= question.text.length
+      await this.displayNewBotAnswer(video, "Sorry, I could not answer that. Please try again.", true) // shown only, not sent back as chat history
+      await this.removeChatWaitingSpinner(video)
+      return
     }
 
     await this.removeChatWaitingSpinner(video)
-    this.updateChatSummary(video)
+    this.updateChatSummary(video).catch((err) => console.error(err))
 
   }
 
-  async displayNewBotAnswer(video, text){
-    video.chats.push({actor: "Bot", text: text})
-    video.chatLength += text.length
+  async displayNewBotAnswer(video, text, isStatus = false){
+    // Status messages are shown to the user but are not part of the conversation sent to the model.
+    video.chats.push({actor: "Bot", text: text, status: isStatus})
+    if (!isStatus) video.chatLength += text.length
     this.setState({videos: this.state.videos})
   }
 
   async displayNewBotAnswerWithStreaming(video, response){
-    video.chats.push({actor: "Bot", text: ""})
-    for await (const event of response.body) {
-        if (event.chunk && event.chunk.bytes) {
-            const chunk = JSON.parse(Buffer.from(event.chunk.bytes).toString("utf-8"));
-            if(chunk.type == "content_block_delta"){
-              video.chats[video.chats.length - 1].text += chunk.delta.text
-              video.chatLength += chunk.delta.text.length // Increment the length of the chat
-              this.setState({videos: this.state.videos})
-            }
-        }
-    };
+    const answer = {actor: "Bot", text: ""}
+    video.chats.push(answer)
+    try {
+      for await (const event of response.body) {
+          if (event.chunk && event.chunk.bytes) {
+              const chunk = JSON.parse(new TextDecoder("utf-8").decode(event.chunk.bytes));
+              // Thinking deltas carry no text; only text deltas belong to the answer.
+              if(chunk.type == "content_block_delta" && chunk.delta.type == "text_delta"){
+                answer.text += chunk.delta.text
+                video.chatLength += chunk.delta.text.length // Increment the length of the chat
+                this.setState({videos: this.state.videos})
+              }
+          }
+      };
+    } catch (err) {
+      // A cut-off answer stays on screen but is not sent back to the model as chat history.
+      answer.status = true
+      video.chatLength -= answer.text.length
+      // An answer that failed before its first word would show as an empty bubble, so drop it.
+      if (answer.text === "") video.chats.splice(video.chats.indexOf(answer), 1)
+      throw err
+    }
   }
 
   async handleChatModelPicker(event){
@@ -575,6 +646,7 @@ export class VideoTable extends Component {
     if (video.chatSummary == ""){
       prompt += "Find the chat below.\n<Chat>\n"
       for (const i in video.chats){
+        if (video.chats[i].status) continue
         if (video.chats[i].actor == "You"){
             prompt += `\nUser: ${video.chats[i].text}`
         }else{
@@ -595,10 +667,8 @@ export class VideoTable extends Component {
         anthropic_version: "bedrock-2023-05-31",    
         system: systemPrompt,
         messages: [
-            { role: "user", content: prompt},
-            { role: "assistant", content: "Here is my succinct answer:"}
+            { role: "user", content: prompt}
         ],
-        temperature: 0.1,
         max_tokens: Math.round(this.maxCharactersForChat/this.estimatedCharactersPerToken),
         stop_sequences: ["\nUser:", "\nYou:"]
       }), 
@@ -607,7 +677,7 @@ export class VideoTable extends Component {
       accept: "application/json"
     };
     const response = await this.bedrockClient.send(new InvokeModelCommand(input));
-    video.chatSummary = JSON.parse(new TextDecoder().decode(response.body)).content[0].text
+    video.chatSummary = answerText(response)
     this.setState({videos: this.state.videos})
   }
 
@@ -799,9 +869,10 @@ export class VideoTable extends Component {
           </Col></Row>
           <Row><Col>
             <Accordion>
+              { this.state.searchError ? <div className="search-error" role="alert">{this.state.searchError}</div> : '' }
               { this.state.pageLoading ? <Spinner className="page-spinner" animation="grow" variant="info" role="status"><span className="visually-hidden">Fetching videos ...</span></Spinner> : '' }
               { Object.keys(this.state.pages).length > 0 && this.state.videos.length > 0 ? this.renderVideoTableBody() : ""}
-              { this.state.firstFetch && Object.keys(this.state.pages).length == 0 && this.state.videos.length == 0 ? <p>Found no relevant video in S3 "{this.rawFolder}" folder</p> : ""}
+              { this.state.firstFetch && !this.state.searchError && Object.keys(this.state.pages).length == 0 && this.state.videos.length == 0 ? <p>Found no relevant video in S3 "{this.rawFolder}" folder</p> : ""}
             </Accordion>
           </Col></Row>
         </Col>

@@ -1,6 +1,10 @@
-import json, os
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+import json, os, time
 import boto3
 import psycopg2
+from psycopg2 import sql
 
 database_name = os.environ['DATABASE_NAME']
 video_table_name = os.environ['VIDEO_TABLE_NAME']
@@ -9,6 +13,11 @@ content_table_name = os.environ['CONTENT_TABLE_NAME']
 secret_name = os.environ['SECRET_NAME']
 embedding_dimension = os.environ["EMBEDDING_DIMENSION"]
 writer_endpoint = os.environ['DB_WRITER_ENDPOINT']
+
+def ddl(*parts):
+    """Join fixed SQL text and quoted identifiers or literals into one statement."""
+    return sql.Composed([part if isinstance(part, sql.Composable) else sql.SQL(part) for part in parts])
+
 
 class Database():
     def __init__(self, writer, database_name, embedding_dimension, port=5432):
@@ -30,15 +39,29 @@ class Database():
         self.username = credentials["username"]
         self.password = credentials["password"]
     
-    def connect_for_writing(self):
+    def connect_for_writing(self, attempts=6, first_wait_seconds=5):
         if self.username is None or self.password is None: self.fetch_credentials()
-            
-        conn = psycopg2.connect(host=self.writer_endpoint, port=self.port, user=self.username, password=self.password, database=self.database_name)
-        self.conn = conn
-        return conn
+
+        # On the first deployment the writer instance can still be starting. A failure here fails the
+        # deployment, and the rollback cannot delete the protected cluster, so wait for it a while
+        # (5 + 10 + 20 + 40 + 80 s at most, well inside the function's 15 minutes).
+        attempt = 0
+        while True:
+            try:
+                self.conn = psycopg2.connect(host=self.writer_endpoint, port=self.port, user=self.username,
+                                             password=self.password, database=self.database_name, connect_timeout=10)
+                return self.conn
+            except psycopg2.OperationalError as error:
+                attempt += 1
+                if attempt == attempts:
+                    raise
+                wait = first_wait_seconds * 2 ** (attempt - 1)
+                print(f"Database not reachable yet, retrying in {wait} s: {error}")
+                time.sleep(wait)
     
     def close_connection(self):
-        self.conn.close()
+        if self.conn is not None:
+            self.conn.close()
         self.conn = None
     
     def setup_vector_db(self, embedding_dimension):
@@ -50,25 +73,25 @@ class Database():
         # Create pgVector extension
         cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
 
-        # For the statements below, semgrep rule for flagging formatted query is disabled as this Lambda is to be invoked in deployment phase by CloudFormation, not user facing.
-
-        # Create videos table and set indexes
-        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-        cur.execute(f"CREATE TABLE {self.video_table_name} (name varchar(200) PRIMARY KEY NOT NULL, uploaded_at timestamp without time zone NOT NULL DEFAULT (current_timestamp AT TIME ZONE 'UTC'), summary text, summary_embedding vector({str(embedding_dimension)}));")
-        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-        cur.execute(f"CREATE INDEX name_index ON {self.video_table_name} (name);")
-        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-        cur.execute(f"CREATE INDEX uploaded_at_index ON {self.video_table_name} (uploaded_at);")
-        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-        cur.execute(f"CREATE INDEX name_and_uploaded_at_index ON {self.video_table_name} (name, uploaded_at);")
-        
-        # Create entities table
-        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-        cur.execute(f"CREATE TABLE {self.entities_table_name} (id bigserial PRIMARY KEY NOT NULL, name VARCHAR(100) NOT NULL, sentiment VARCHAR(20), reason text, video_name varchar(200) NOT NULL REFERENCES {self.video_table_name}(name));")
-       
-        # Create content table
-        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-        cur.execute(f"CREATE TABLE {self.content_table_name} (id bigserial PRIMARY KEY NOT NULL, chunk text NOT NULL, chunk_embedding vector({str(embedding_dimension)}), video_name varchar(200) NOT NULL REFERENCES {self.video_table_name}(name));")
+        # Table names come from the stack's settings. They are quoted as identifiers and the
+        # embedding dimension is passed as an integer, so no setting can change the statements.
+        videos = sql.Identifier(self.video_table_name)
+        entities = sql.Identifier(self.entities_table_name)
+        content = sql.Identifier(self.content_table_name)
+        dimension = sql.Literal(int(embedding_dimension))
+        statements = [
+            # Videos table and its indexes
+            ddl("CREATE TABLE IF NOT EXISTS ", videos, " (name varchar(200) PRIMARY KEY NOT NULL, uploaded_at timestamp without time zone NOT NULL DEFAULT (current_timestamp AT TIME ZONE 'UTC'), summary text, summary_embedding vector(", dimension, "));"),
+            ddl("CREATE INDEX IF NOT EXISTS name_index ON ", videos, " (name);"),
+            ddl("CREATE INDEX IF NOT EXISTS uploaded_at_index ON ", videos, " (uploaded_at);"),
+            ddl("CREATE INDEX IF NOT EXISTS name_and_uploaded_at_index ON ", videos, " (name, uploaded_at);"),
+            # Entities table
+            ddl("CREATE TABLE IF NOT EXISTS ", entities, " (id bigserial PRIMARY KEY NOT NULL, name VARCHAR(100) NOT NULL, sentiment VARCHAR(20), reason text, video_name varchar(200) NOT NULL REFERENCES ", videos, "(name));"),
+            # Content table
+            ddl("CREATE TABLE IF NOT EXISTS ", content, " (id bigserial PRIMARY KEY NOT NULL, chunk text NOT NULL, chunk_embedding vector(", dimension, "), video_name varchar(200) NOT NULL REFERENCES ", videos, "(name));"),
+        ]
+        for statement in statements:
+            cur.execute(statement)
 
         self.conn.commit()
         cur.close()
@@ -86,12 +109,16 @@ def on_event(event, context):
 
 
 def on_create(event):
+    db = Database(writer=writer_endpoint, database_name = database_name, embedding_dimension = embedding_dimension)
     try:
-        db = Database(writer=writer_endpoint, database_name = database_name, embedding_dimension = embedding_dimension)
         db.setup_vector_db(embedding_dimension)
-        db.close_connection()
     except Exception as e:
-        print(e)
+        # Fail the custom resource so CloudFormation reports the problem instead of
+        # finishing a stack whose database has no tables.
+        print(f"Database setup failed: {e}")
+        raise
+    finally:
+        db.close_connection()
     
     return {'PhysicalResourceId': "VectorDBDatabaseSetup"}
 

@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """REST API and the video search Lambda."""
 from aws_cdk import (
     aws_iam as _iam,
@@ -20,6 +23,7 @@ def create_api(
     construct_id,
     aurora_cluster_secret,
     aws_region,
+    bedrock_invoke_statements,
     private_with_egress_subnets,
     user_pool,
     vpc,
@@ -75,11 +79,7 @@ def create_api(
         inline_policies={
             "VideoSearchPolicy": _iam.PolicyDocument(
                 statements=[
-                    _iam.PolicyStatement(
-                        actions=["bedrock:InvokeModel"],
-                        resources=[f"arn:aws:bedrock:{aws_region}::foundation-model/*"],
-                        effect=_iam.Effect.ALLOW,
-                    ),
+                    *bedrock_invoke_statements(["bedrock:InvokeModel"]),
                     _iam.PolicyStatement(
                         actions=["secretsmanager:GetSecretValue"],
                         resources=[aurora_cluster_secret.secret_full_arn],
@@ -95,10 +95,8 @@ def create_api(
     )
 
 
-    # Suppress CDK nag rule for using * in IAM policy since for flexibility in choosing Bedrock model.
     # Suppress CDK nag rule for using managed policy AWSLambdaVPCAccessExecutionRole and AWSLambdaBasicExecutionRole
     NagSuppressions.add_resource_suppressions(video_search_role, [
-        { "id": 'AwsSolutions-IAM5', "reason": 'Allow  * in the resources string for flexibility in choosing Bedrock model' },
         { "id": 'AwsSolutions-IAM4', "reason": 'Allow  using managed policy AWSLambdaVPCAccessExecutionRole and AWSLambdaBasicExecutionRole' }
     ], True)
 
@@ -107,10 +105,10 @@ def create_api(
         role=video_search_role,
         function_name=f"{construct_id}-videos-search",
         handler='lambda-handler.handler',
-        runtime=_lambda.Runtime.PYTHON_3_13,
+        runtime=_lambda.Runtime.PYTHON_3_15,
         code=_lambda.Code.from_asset('./lib/videos_search',
             bundling= BundlingOptions(
-            image= _lambda.Runtime.PYTHON_3_13.bundling_image,
+            image= _lambda.Runtime.PYTHON_3_15.bundling_image,
             command= [
                 'bash',
                 '-c',
@@ -147,16 +145,15 @@ def create_api(
         max_capacity=1
     )
 
-    # Suppress CDK nag rule for using * in IAM policy since for flexibility in choosing Bedrock model and for calling routes in API Gateway WebSocket APIs
     # Suppress CDK nag rule for using managed policy AWSLambdaVPCAccessExecutionRole and AWSLambdaBasicExecutionRole
     NagSuppressions.add_resource_suppressions(videos_search_function, [
-        { "id": 'AwsSolutions-IAM5', "reason": 'Allow  * in the resources string for flexibility in choosing Bedrock model' },
         { "id": 'AwsSolutions-IAM4', "reason": 'Allow  using managed policy AWSLambdaVPCAccessExecutionRole and AWSLambdaBasicExecutionRole' }
     ], True)
 
     # API Gateway - Lambda integration
     videos_search_function_integration = _apigw.LambdaIntegration(
-        videos_search_function,
+        # Call the alias, which has the provisioned concurrency, not $LATEST.
+        videos_search_alias,
         integration_responses=[
             _apigw.IntegrationResponse(
                 status_code="200",

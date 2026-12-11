@@ -1,9 +1,12 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Entry point of the main analyzer ECS task. The logic lives in the sibling modules imported below."""
 import os, json
 import logging
 
 from settings import (  # noqa: F401  (re-exported for callers that import from index)
-    ssm, session, engine, Base, username, password, model_id, vqa_model_id, embedding_model_id,
+    ssm, session, engine, Base, model_id, vqa_model_id, embedding_model_id,
     bucket_name, frame_interval, video_s3_path, transcription_folder, transcription_job_name,
     label_detection_job_id, label_detection_enabled, transcription_enabled,
     summary_folder, entity_sentiment_folder, video_script_folder, video_caption_folder,

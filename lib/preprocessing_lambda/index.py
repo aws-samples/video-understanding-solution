@@ -1,7 +1,10 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 import json, os
 import boto3
 from datetime import datetime, timezone
-from sqlalchemy import create_engine, Column, Text, DateTime, String, func
+from sqlalchemy import create_engine, event, Column, Text, DateTime, String, func
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import mapped_column, sessionmaker
 from sqlalchemy.sql import bindparam
@@ -20,11 +23,18 @@ CONFIG_TRANSCRIPTION_ENABLED = "transcription_enabled"
 ssm = boto3.client('ssm')
 secrets_manager = boto3.client('secretsmanager')
 
-credentials = json.loads(secrets_manager.get_secret_value(SecretId=secret_name)["SecretString"])
-username = credentials["username"]
-password = credentials["password"]
 
-engine = create_engine(f'postgresql://{username}:{password}@{writer_endpoint}:5432/{database_name}')
+engine = create_engine(f'postgresql+psycopg2://{writer_endpoint}:5432/{database_name}')
+
+
+@event.listens_for(engine, "do_connect")
+def use_current_credentials(dialect, connection_record, cargs, cparams):
+    # Read the secret for each new connection, so a warm environment picks up a rotated password.
+    credentials = json.loads(secrets_manager.get_secret_value(SecretId=secret_name)["SecretString"])
+    cparams["user"] = credentials["username"]
+    cparams["password"] = credentials["password"]
+
+
 Base = declarative_base()
 
 class Videos(Base):
@@ -74,13 +84,14 @@ def handler(event, context):
     configuration_parameter = json.loads(configuration_parameter_json)
 
 
+    # session.begin() commits when the block ends and rolls back if it raises, so the warm environment's
+    # session never stays in a failed transaction.
     with session.begin():
         date_now = datetime.now(timezone.utc)
         session.execute(upsert, {
-            "name": video_name,  
+            "name": video_name,
             "uploaded_at": date_now
         })
-        session.commit()
 
     return {
         'statusCode': 200,

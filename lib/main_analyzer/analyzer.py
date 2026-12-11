@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Video analysis: video timeline, summary, entities and embeddings with Amazon Bedrock, stored in S3 and Aurora."""
 import time, json, copy, math, re
 from abc import ABC, abstractmethod
@@ -6,17 +9,65 @@ import logging
 
 import boto3
 from botocore.config import Config
-from sqlalchemy import Column, DateTime, String, Text, Integer, ForeignKey, update
+from sqlalchemy import Column, DateTime, String, Text, Integer, ForeignKey, delete, update
 from sqlalchemy.orm import mapped_column
 from pgvector.sqlalchemy import Vector
 
 from findings import CelebrityFinding, FaceFinding, ObjectFinding
 from settings import (
-    Base, session, bucket_name, embedding_dimension, video_table_name, entities_table_name, content_table_name,
-    summary_folder, entity_sentiment_folder, video_script_folder, video_caption_folder,
-    transcription_job_name, transcription_enabled,
+    Base, session, embedding_dimension, video_table_name, entities_table_name, content_table_name,
+    video_caption_folder, transcription_enabled,
 )
 
+
+
+# Without assistant prefill, models may open with a line such as "Here is the summary of the video:".
+# That text would be stored, shown in the UI and embedded for search, so ask for none and drop it if it comes.
+NO_PREAMBLE_INSTRUCTION = "Answer with the requested content only. Do not add an introduction or a closing remark."
+# Answers are written in the video's language, so a preamble can be in any language. These are dropped:
+# - an English line that announces the answer, such as "Here is the summary:" or "Sure, here it is:".
+#   "Here are the three key moments of the video:" names no answer, so it is a heading and is kept.
+# - a first line ending with a colon that starts with "here is" in another language and names the answer
+#   (summary, entities, answer, analysis), such as "Voici le résumé de la vidéo :" or "以下は動画の要約です：".
+#   "这是一段关于烹饪的视频，厨师展示了三种方法：" names none, so it is content. Other lines ending with a colon are content
+#   ("In this video a chef shows three ways to cook pasta:"), and so is a line followed by a list
+#   ("以下の三つの場面：\n1. ..."), so they are kept. Entity rows contain "|",
+#   so they are never taken for one.
+# - an English announcement at the start of the answer's first line, such as "Here is the summary: The video ...".
+# A line like "Sure Shot Inc|positive|reason: ..." or "Certainly the key moment: the dragon." is content and is kept.
+_PREAMBLE_ENGLISH_LINE = re.compile(
+    r"\A\s*(?:(?:here|below) (?:is|are)\b[^\n|:]{0,60}?\b(?:summary|entities|entity list|answer|analysis|response)\b[^\n|:]{0,20}"
+    # "Sure, here is the summary:" is a preamble; "Sure, the three ways are:" introduces content and stays.
+    r"|(?:sure|certainly)[,.!]?(?:[ \t]+(?:here's|(?:here|below) (?:is|are))[^\n|:]{0,60})?):[ \t]*\n+",
+    re.IGNORECASE,
+)
+_PREAMBLE_LINE = re.compile(
+    r"\A\s*(?:voici|voilà|aqu[ií] (?:est[aá]n?|estão|tienes|tiene|va|vai)|segue|hier (?:ist|sind|kommt|folgt|is|zijn)"
+    r"|ecco|di seguito|以下|下面是|这是|こちらは|다음은|아래는)[^\n|:：]{0,100}?"
+    # The line must name the answer, so "Voici une vidéo où un chef montre trois façons :" stays as content.
+    r"(?:r[ée]sum[ée]|resumen|resumo|zusammenfassung|riassunto|samenvatting|sintesi|synth[eè]se"
+    r"|entit[éeà]|entidades|entitäten|entiteiten|r[ée]ponse|respuesta|resposta|antwort|risposta|antwoord"
+    r"|analyse|an[áa]lisis|an[áa]lise|analisi|要約|摘要|总结|總結|概要|まとめ|实体|實體|エンティティ|回答|答案|分析|요약|엔티티|개체|답변|분석)"
+    r"[^\n|:：]{0,40}[:：][ \t]*\n+(?=\S)(?![-*•]|\d+[.)])",
+    re.IGNORECASE,
+)
+# With text after the colon on the same line, only a bare announcement such as "Here is the summary of the
+# video:" goes; "Here is an analysis of why it rains: ..." is a sentence of the answer and stays.
+_PREAMBLE_SAME_LINE = re.compile(
+    r"\A\s*(?:(?:sure|certainly)[,.!]\s*)?(?:(?:here|below) (?:is|are)|here's)\s+(?:the|my|your|a|an)\s+"
+    r"(?:(?:short|brief|full|final|requested|video|extracted)\s+)?(?:summary|entities|entity list|answer|analysis|response)"
+    r"(?:\s+(?:of|for|from)\s+(?:the|this|your)\s+(?:video|clip|footage|frames?))?"
+    r"(?:\s+(?:you asked for|I extracted|requested))?\s*:[ \t]+(?=\S)",
+    re.IGNORECASE,
+)
+
+
+def strip_preamble(text: str) -> str:
+    for preamble in (_PREAMBLE_ENGLISH_LINE, _PREAMBLE_LINE, _PREAMBLE_SAME_LINE):
+        stripped = preamble.sub("", text, count=1)
+        if stripped != text:
+            return stripped
+    return text
 
 class VideoAnalyzer(ABC):
     def __init__(self, 
@@ -104,7 +155,7 @@ class VideoAnalyzer(ABC):
         video_name = Column(ForeignKey(f"{video_table_name}.name"), nullable=False)
   
     @abstractmethod
-    def call_llm(self, system_prompt, prompt, prefilled_response):
+    def call_llm(self, system_prompt, prompt, stop_sequences=None):
         pass
     
     @abstractmethod
@@ -114,6 +165,7 @@ class VideoAnalyzer(ABC):
     def preprocess_visual_objects(self):
         visual_objects_across_timestamps = dict(sorted(copy.deepcopy(self.original_visual_objects).items()))
 
+        previous_labels: list = []
         timestamp_millis: int
         visual_objects_at_particular_timestamp: list
         for timestamp_millis, visual_objects_at_particular_timestamp in list(visual_objects_across_timestamps.items()):
@@ -121,7 +173,14 @@ class VideoAnalyzer(ABC):
             
             # Find the top N of the identified visual objects who have confidence score >= threshold, and return the object label name only
             top_n_threshold = ObjectFinding.top_n_threshold
-            visual_objects_at_particular_timestamp = [object_finding.display() for object_finding in filter(lambda obj: obj.confidence_score >= ObjectFinding.confidence_score_threshold, visual_objects_at_particular_timestamp )][:top_n_threshold]
+            top_labels = [object_finding.display() for object_finding in filter(lambda obj: obj.confidence_score >= ObjectFinding.confidence_score_threshold, visual_objects_at_particular_timestamp )][:top_n_threshold]
+            # Drop timestamps with no confident label, and those whose labels repeat the previous
+            # timestamp's, as the visual texts are, so the timeline only grows when the labels change.
+            if len(top_labels) == 0 or top_labels == previous_labels:
+                del visual_objects_across_timestamps[timestamp_millis]
+            else:
+                visual_objects_across_timestamps[timestamp_millis] = top_labels
+                previous_labels = top_labels
       
         self.visual_objects = sorted(visual_objects_across_timestamps.items())
         # TODO : Store this in DB and use in analytics
@@ -295,7 +354,6 @@ class VideoAnalyzer(ABC):
                         f"{self.prompt_translate()}\n"
 
         video_script_length = len(self.combined_video_script)
-        prefilled_response = "Here is the summary of the video:"
 
         # When the video is short enough to fit into 1 chunk
         if video_script_length <= self.video_script_chunk_size_for_summary_generation:
@@ -313,10 +371,12 @@ class VideoAnalyzer(ABC):
             f"{self.prompt_translate()}\n" \
             "</Task>\n\n"
 
-            self.video_rolling_summary = self.call_llm(system_prompt, prompt, prefilled_response, stop_sequences=["<Task>"])
+            self.video_rolling_summary = self.call_llm(system_prompt, prompt, stop_sequences=["<Task>"])
         # When the video is long enough to be divided into multiple chunks to fit within LLM's context length
         else:
-            number_of_chunks = math.ceil( (video_script_length + 1) / (self.video_script_chunk_size_for_summary_generation - self.video_script_chunk_overlap_for_summary_generation) )
+            # Chunks start every chunk_size characters (each reaches back by the overlap), so count with that stride;
+            # counting with chunk_size - overlap could add a last part with no text in it.
+            number_of_chunks = math.ceil(video_script_length / self.video_script_chunk_size_for_summary_generation)
 
             for chunk_number in range(0, number_of_chunks):
                 is_last_chunk = (chunk_number == (number_of_chunks - 1))
@@ -353,7 +413,7 @@ class VideoAnalyzer(ABC):
                     f"{self.prompt_translate()}\n" \
                     "</Task>\n\n"
                     
-                    chunk_summary = self.call_llm(system_prompt, prompt, prefilled_response, stop_sequences=["<Task>"])
+                    chunk_summary = self.call_llm(system_prompt, prompt, stop_sequences=["<Task>"])
                     self.video_rolling_summary = chunk_summary
                 elif is_first_chunk:
                     prompt = f"The video has {number_of_chunks} parts. The below Video Timeline is only for the first part.\n\n" \
@@ -366,7 +426,7 @@ class VideoAnalyzer(ABC):
                     f"{self.prompt_translate()}\n" \
                     "</Task>\n\n"
                     
-                    chunk_summary = self.call_llm(system_prompt, prompt, prefilled_response, stop_sequences=["<Task>"])
+                    chunk_summary = self.call_llm(system_prompt, prompt, stop_sequences=["<Task>"])
                     self.video_rolling_summary = chunk_summary
                 else:
                     prompt = f"The video has {number_of_chunks} parts.\n\n" \
@@ -383,7 +443,7 @@ class VideoAnalyzer(ABC):
                     f"{self.prompt_translate()}\n" \
                     "</Task>\n\n"
                     
-                    chunk_summary = self.call_llm(system_prompt, prompt, prefilled_response, stop_sequences=["<Task>"])
+                    chunk_summary = self.call_llm(system_prompt, prompt, stop_sequences=["<Task>"])
                     self.video_rolling_summary = chunk_summary
 
         return self.video_rolling_summary
@@ -400,8 +460,6 @@ class VideoAnalyzer(ABC):
                         "Human faces (face) lists the face seen in the video at that second. This may have information about the facial features and the face location relative to the video frame. \n"
                         
         video_script_length = len(self.combined_video_script)
-
-        prefilled_response = "Here are the entities I extracted:"
 
         # When the video is short enough to fit into 1 chunk
         if video_script_length <= self.video_script_chunk_size_for_entities_extraction:
@@ -430,9 +488,9 @@ class VideoAnalyzer(ABC):
             "STRICTLY FOLLOW the format above. DO NOT mention Video Timeline or video timeline.\n" \
             "</Task>\n\n"
           
-            self.video_rolling_sentiment = self.call_llm(system_prompt, prompt, prefilled_response, temperature=0.1, stop_sequences=["<Task>"])
+            self.video_rolling_sentiment = self.call_llm(system_prompt, prompt, stop_sequences=["<Task>"])
         else:
-            number_of_chunks = math.ceil( (video_script_length + 1) / (self.video_script_chunk_size_for_entities_extraction - self.video_script_chunk_overlap_for_entities_extraction) )
+            number_of_chunks = math.ceil(video_script_length / self.video_script_chunk_size_for_entities_extraction)
             
             for chunk_number in range(0, number_of_chunks):
                 is_last_chunk = (chunk_number == (number_of_chunks - 1))
@@ -478,7 +536,7 @@ class VideoAnalyzer(ABC):
                     "Your answer should include entities found from previous part/s as well. DO NOT duplicate entities.\n" \
                     "</Task>\n\n"
                     
-                    chunk_sentiment = self.call_llm(system_prompt, prompt, prefilled_response, temperature=0.01, stop_sequences=["<Task>"])
+                    chunk_sentiment = self.call_llm(system_prompt, prompt, stop_sequences=["<Task>"])
                     self.video_rolling_sentiment = chunk_sentiment
                 elif is_first_chunk:
                     prompt = f"The video has {number_of_chunks} parts. The below Video Timeline is only for the first part.\n\n" \
@@ -502,7 +560,7 @@ class VideoAnalyzer(ABC):
                     "I know you need all parts of the video to come with the entity list. Therefore, for now you only need to give an INTERMEDIATE results by listing the entities you have in this first part of the video.\n" \
                     "</Task>\n\n"
                     
-                    chunk_sentiment = self.call_llm(system_prompt, prompt, prefilled_response, temperature=0.01, stop_sequences=["<Task>"])
+                    chunk_sentiment = self.call_llm(system_prompt, prompt, stop_sequences=["<Task>"])
                     self.video_rolling_sentiment = chunk_sentiment
                 else:
                     prompt = f"The video has {number_of_chunks} parts. The below Video Timeline is only for part {chunk_number+1} of the video.\n\n" \
@@ -528,7 +586,7 @@ class VideoAnalyzer(ABC):
                     "I know you need all parts of the video to come with the entity list. Therefore, for now you only need to give an INTERMEDIATE results by listing the entities you have so far. DO NOT duplicate entities.\n" \
                     "</Task>\n\n"
                     
-                    chunk_sentiment = self.call_llm(system_prompt, prompt, prefilled_response, temperature=0.01, stop_sequences=["<Task>"])
+                    chunk_sentiment = self.call_llm(system_prompt, prompt, stop_sequences=["<Task>"])
                     self.video_rolling_sentiment = chunk_sentiment
                 
         return self.video_rolling_sentiment
@@ -551,12 +609,12 @@ class VideoAnalyzer(ABC):
         )
         
         session.execute(update_stmt)
-        session.commit()
 
     def store_sentiment_result(self):
         # Extract entities and sentiment from the string
         entities_dict: dict[str, dict[str, str]] = {}
-        entity_regex = r"\n*([^|\n]+?)\|\s*(positive|negative|neutral|mixed|N\/A)\s*\|([^|\n]+?)\n"
+        # The last row usually has no newline after it, so the end of the text also ends a row.
+        entity_regex = r"\n*([^|\n]+?)\|\s*(positive|negative|neutral|mixed|N\/A)\s*\|([^|\n]+?)(?:\n|\Z)"
         for match in re.finditer(entity_regex, self.entities):
             entity = match.group(1).strip()
             sentiment = match.group(2)
@@ -576,15 +634,16 @@ class VideoAnalyzer(ABC):
         for entity, value in entities_dict.items():
             # Store entity in database
             entities.append(self.Entities(
-                name=entity,
+                # The column holds 100 characters; a longer name from the model would fail the whole store.
+                name=entity[:100],
                 sentiment=value['sentiment'],
                 reason=value['reason'],
                 video_name=self.video_path
             ))
 
-        # Store into database
+        # Store into database, replacing the rows of an earlier run on the same video
+        session.execute(delete(self.Entities).where(self.Entities.video_name == self.video_path))
         session.add_all(entities)
-        session.commit()
         
     def store_video_script_result(self):
         self.s3_client.put_object(
@@ -595,7 +654,8 @@ class VideoAnalyzer(ABC):
 
         # Chunking the video script for storage in DB while converting them to embedding
         video_script_length = len(self.video_script)
-        number_of_chunks = math.ceil( (video_script_length + 1) / self.embedding_storage_chunk_size)
+        # At least one chunk, and no empty one when the length is an exact multiple of the chunk size.
+        number_of_chunks = max(1, math.ceil(video_script_length / self.embedding_storage_chunk_size))
 
         chunks: list[self.Contents] = []
         for chunk_number in range(0, number_of_chunks):
@@ -623,9 +683,9 @@ class VideoAnalyzer(ABC):
                 video_name=self.video_path
             ))
 
-        # Store in database
+        # Store in database, replacing the rows of an earlier run on the same video
+        session.execute(delete(self.Contents).where(self.Contents.video_name == self.video_path))
         session.add_all(chunks)
-        session.commit()
     
     def store_video_visual_captions(self):
         self.s3_client.put_object(
@@ -635,6 +695,7 @@ class VideoAnalyzer(ABC):
         )
 
     def run(self):
+        self.preprocess_visual_objects()
         self.preprocess_visual_scenes()
         self.preprocess_visual_captions()
         self.preprocess_visual_texts()
@@ -650,10 +711,15 @@ class VideoAnalyzer(ABC):
         self.video_script = self.all_combined_video_script
     
     def store(self):
+        # The database writes are committed together, so a failure in a later step (an embedding
+        # call, say) never leaves this video with new content rows next to an old summary or entities.
+        # Until the commit, an earlier run's rows stay in place. The S3 files are written as each step
+        # runs, so after such a failure S3 can hold the new run's files; the run fails and can be retried.
         self.store_video_visual_captions()
         self.store_video_script_result()
         self.store_summary_result()
         self.store_sentiment_result()
+        session.commit()
 
 
 class VideoAnalyzerBedrock(VideoAnalyzer):    
@@ -685,28 +751,24 @@ class VideoAnalyzerBedrock(VideoAnalyzer):
         self.llm_parameters = {
             "anthropic_version": "bedrock-2023-05-31",    
             "max_tokens": 2000,
-            "temperature": 0.7,
-            "top_k": 10,
             "stop_sequences": []
         }
     
-    def call_llm(self, system_prompt: str, prompt: str, prefilled_response: str, temperature=None, top_k=None, stop_sequences=[]) -> str:
-        self.llm_parameters["system"] = system_prompt
-        self.llm_parameters["messages"] = [
+    def call_llm(self, system_prompt: str, prompt: str, stop_sequences=None) -> str:
+        # Build the request from a copy so stop sequences from one call do not leak into the next.
+        # Current Claude models reject assistant prefill and sampling parameters, so the conversation ends with the user turn.
+        llm_parameters = copy.deepcopy(self.llm_parameters)
+        llm_parameters["system"] = f"{system_prompt}\n\n{NO_PREAMBLE_INSTRUCTION}"
+        llm_parameters["messages"] = [
             {
                 "role": "user",
                 "content":  prompt
-            },
-            { "role": "assistant", "content": prefilled_response},
+            }
         ]
-        if temperature is not None:
-            self.llm_parameters['temperature'] = temperature
-        if top_k is not None:
-            self.llm_parameters['top_k'] = top_k
         if stop_sequences is not None:
-            self.llm_parameters['stop_sequences'] += stop_sequences
+            llm_parameters['stop_sequences'] = llm_parameters['stop_sequences'] + list(stop_sequences)
         
-        encoded_input = json.dumps(self.llm_parameters).encode("utf-8")
+        encoded_input = json.dumps(llm_parameters).encode("utf-8")
         call_done = False
         while(not call_done):
             try:
@@ -719,8 +781,10 @@ class VideoAnalyzerBedrock(VideoAnalyzer):
                 logging.error(f"Error calling LLM: {str(e)}")
                 raise e
 
-        response: str = json.loads(bedrock_response.get("body").read())["content"][0]["text"]
-        return response
+        # Current Claude models can return a thinking block before the answer, so join the text blocks.
+        content = json.loads(bedrock_response.get("body").read())["content"]
+        response: str = "".join(c["text"] for c in content if c.get("type") == "text")
+        return strip_preamble(response)
     
     def call_embedding_llm(self, document):
         # Get summary embedding

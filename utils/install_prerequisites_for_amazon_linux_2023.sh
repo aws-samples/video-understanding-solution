@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
 
 # Install Python if not installed or if the version is below the required one
 needPython=false
@@ -74,13 +76,13 @@ nvm use 20.10.0
 rm /tmp/nvm_install.sh
 
 node -e "console.log('Currently running Node.js ' + process.version)"
-npm install -g aws-cdk@">=2.173.1"
-npm install -g @aws-cdk/aws-amplify-alpha@">=2.173.1-alpha.0"
+npm install -g aws-cdk@">=2.1149.0"
+npm install -g @aws-cdk/aws-amplify-alpha@">=2.278.0-alpha.0"
 
 python3 -m pip install --upgrade pip
-python3 -m pip install --upgrade "aws-cdk-lib>=2.173.1"
+python3 -m pip install --upgrade "aws-cdk-lib>=2.278.0"
 python3 -m pip install --upgrade "aws-cdk.aws-amplify-alpha"
-python3 -m pip install --upgrade "cdk-nag>=2.34.8"
+python3 -m pip install --upgrade "cdk-nag>=2.34.8,<3"
 
 # Install Docker if not installed. It will be needed to build the code for the AWS Lambda functions during CDK deployment.
 if ! command -v docker &> /dev/null
