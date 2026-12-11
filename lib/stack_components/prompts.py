@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Bedrock Prompt Management prompt for frame-level visual extraction."""
 import base64
 
@@ -33,12 +36,41 @@ def create_prompts(
             "PromptSetupPolicy": _iam.PolicyDocument(
                 statements=[
                     _iam.PolicyStatement(
-                        actions=[
-                            "bedrock:CreatePrompt",
-                            "bedrock:DeletePrompt",
-                            "bedrock:CreatePromptVersion"
-                        ],
+                        # CreatePrompt has no resource-level permissions (Service Authorization Reference),
+                        # so "*" is required. The conditions keep it to this deployment's region and to
+                        # prompts created with the solution's tag and no other tag.
+                        actions=["bedrock:CreatePrompt"],
                         resources=["*"],
+                        conditions={
+                            "StringEquals": {
+                                "aws:RequestedRegion": aws_region,
+                                "aws:RequestTag/Application": "VideoUnderstandingSolution",
+                            },
+                            "ForAllValues:StringEquals": {"aws:TagKeys": ["Application"]},
+                        },
+                        effect=_iam.Effect.ALLOW,
+                    ),
+                    _iam.PolicyStatement(
+                        # Tagging the new prompt, in case CreatePrompt authorizes its tags separately.
+                        actions=["bedrock:TagResource"],
+                        resources=[f"arn:aws:bedrock:{aws_region}:{self.account}:prompt/*"],
+                        conditions={
+                            "StringEquals": {"aws:RequestTag/Application": "VideoUnderstandingSolution"},
+                            "ForAllValues:StringEquals": {"aws:TagKeys": ["Application"]},
+                        },
+                        effect=_iam.Effect.ALLOW,
+                    ),
+                    # The Service Authorization Reference lists the prompt resource type for each of these,
+                    # ListPrompts included (the Lambda passes promptIdentifier), so prompt/* matches them.
+                    _iam.PolicyStatement(
+                        actions=[
+                            "bedrock:UpdatePrompt",
+                            "bedrock:DeletePrompt",
+                            "bedrock:CreatePromptVersion",
+                            "bedrock:ListPrompts",
+                            "bedrock:GetPrompt",
+                        ],
+                        resources=[f"arn:aws:bedrock:{aws_region}:{self.account}:prompt/*"],
                         effect=_iam.Effect.ALLOW,
                     ),
                     _iam.PolicyStatement(
@@ -61,17 +93,17 @@ def create_prompts(
 
     NagSuppressions.add_resource_suppressions(prompt_setup_role, [
         { "id": 'AwsSolutions-IAM4', "reason": 'Allow using AWSLambdaBasicExecutionRole managed role'},
-        { "id": 'AwsSolutions-IAM5', "reason": 'Allow using * for Bedrock prompt management APIs'}
+        { "id": 'AwsSolutions-IAM5', "reason": 'bedrock:CreatePrompt has no resource-level permissions (Service Authorization Reference), so it needs * and is limited to this region. The other prompt actions use this account and region prompt/* because the prompt ID is generated at create time.'}
     ], True)
 
     prompt_setup_lambda = _lambda.Function(
         scope=self,
         id="PromptSetupLambda",
         function_name=f"{construct_id}-prompt-setup",
-        runtime=_lambda.Runtime.PYTHON_3_13,
+        runtime=_lambda.Runtime.PYTHON_3_15,
         code=_lambda.Code.from_asset("./lib/prompt_setup_lambda",
             bundling= BundlingOptions(
-                image= _lambda.Runtime.PYTHON_3_13.bundling_image,
+                image= _lambda.Runtime.PYTHON_3_15.bundling_image,
                 command= [
                     'bash',
                     '-c',
@@ -107,6 +139,9 @@ def create_prompts(
             "visual_extraction_prompt_variant_name": visual_extraction_prompt_variant_name,
             "visual_extraction_system_prompt_text": base64.b64encode(default_visual_extraction_system_prompt.encode('utf-8')).decode('utf-8'),
             "visual_extraction_task_prompt_text": base64.b64encode(default_visual_extraction_task_prompt.encode('utf-8')).decode('utf-8'),
-            "configuration_parameter_name": configuration_parameters_ssm.parameter_name
+            "configuration_parameter_name": configuration_parameters_ssm.parameter_name,
+            # Not used by the function. A change to the default configuration makes CloudFormation
+            # rewrite the parameter without the prompt, and this sends an Update that puts it back.
+            "configuration_default_value": configuration_parameters_ssm.string_value,
         }
     )

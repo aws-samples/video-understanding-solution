@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 from aws_cdk import (
     Stack,
     CfnOutput,
@@ -15,6 +18,7 @@ from stack_components.auth import create_auth
 from stack_components.api import create_api
 from stack_components.web_ui import create_web_ui
 from stack_components.admin_user import create_admin_user
+from stack_components.bedrock_access import invoke_model_statements
 
 
 class VideoUnderstandingSolutionStack(Stack):
@@ -23,6 +27,8 @@ class VideoUnderstandingSolutionStack(Stack):
         
         aws_region = Stack.of(self).region
         aws_account_id = Stack.of(self).account
+        def bedrock_invoke_statements(actions):
+            return invoke_model_statements(actions, aws_region, aws_account_id)
         admin_email_address = self.node.try_get_context("email") 
 
         Aspects.of(self).add(AwsSolutionsChecks(verbose=True))
@@ -58,6 +64,7 @@ class VideoUnderstandingSolutionStack(Stack):
             aurora_cluster_secret=aurora_cluster_secret,
             aws_account_id=aws_account_id,
             aws_region=aws_region,
+            bedrock_invoke_statements=bedrock_invoke_statements,
             configuration_parameters_ssm=configuration_parameters_ssm,
             new_video_uploaded_rule=new_video_uploaded_rule,
             private_with_egress_subnets=private_with_egress_subnets,
@@ -69,6 +76,7 @@ class VideoUnderstandingSolutionStack(Stack):
             self,
             construct_id=construct_id,
             aws_region=aws_region,
+            bedrock_invoke_statements=bedrock_invoke_statements,
             video_bucket_s3=video_bucket_s3,
         )
 
@@ -77,6 +85,7 @@ class VideoUnderstandingSolutionStack(Stack):
             construct_id=construct_id,
             aurora_cluster_secret=aurora_cluster_secret,
             aws_region=aws_region,
+            bedrock_invoke_statements=bedrock_invoke_statements,
             private_with_egress_subnets=private_with_egress_subnets,
             user_pool=user_pool,
             vpc=vpc,
@@ -131,7 +140,7 @@ class VideoUnderstandingSolutionStack(Stack):
         ])
 
         NagSuppressions.add_resource_suppressions_by_path(self, "/VideoUnderstandingStack/AmplifyDeployRole/DefaultPolicy/Resource", [
-            {"id": "AwsSolutions-IAM5", "reason": "Allowing S3 access for Lambda to deploy to Amplify with the wildcard use"}
+            {"id": "AwsSolutions-IAM5", "reason": "The pipeline Lambda action grants codepipeline:PutJobSuccessResult and PutJobFailureResult, which have no resource-level permissions, on *. A Deny on the role keeps them to this region."}
         ])
 
         CfnOutput(self, "bucket_name", value=video_bucket_s3.bucket_name)

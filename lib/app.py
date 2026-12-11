@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
 import os
 
 from aws_cdk import ( 
@@ -15,11 +17,13 @@ allowed_regions = ["us-east-1", "us-west-2"]
 print(f"Account ID: {account}")
 print(f"Region: {region}")
 
-try:
-    if region not in allowed_regions:
-        raise AssertionError
-except AssertionError:
-    print(f"Selected region is {region}. Please use only one of these regions {str(allowed_regions)}")
+if region not in allowed_regions:
+    message = f"Selected region is {region}. Please use only one of these regions {str(allowed_regions)}"
+    # utils/destroy.sh sets VUS_DESTROY, so a stack an older version deployed elsewhere can still be removed.
+    if os.environ.get("VUS_DESTROY") != "1":
+        # Stop before synthesizing: the solution relies on models and features only available in these regions.
+        raise SystemExit(message)
+    print(message)
 
 
 app = App()

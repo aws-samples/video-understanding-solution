@@ -1,5 +1,9 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Custom resource that creates the Cognito admin user and invite message."""
 from aws_cdk import (
+    aws_cognito as _cognito,
     aws_iam as _iam,
     aws_lambda as _lambda,
     Duration,
@@ -62,7 +66,7 @@ def create_admin_user(
         scope=self,
         id="CognitoUserSetupLambda",
         function_name=f"CognitoUserSetupLambda",
-        runtime=_lambda.Runtime.PYTHON_3_13,
+        runtime=_lambda.Runtime.PYTHON_3_15,
         code=_lambda.Code.from_asset("./lib/cognito_user_setup"),
         handler="index.on_event",
         role=cognito_user_setup_role,
@@ -84,6 +88,18 @@ def create_admin_user(
         { "id": 'AwsSolutions-IAM5', "reason": 'The Lambda function is managed by Provider.'}
     ], True)
 
+    # Declare the invite message on the user pool too. CloudFormation then sets it again whenever it
+    # updates the pool; the custom resource runs only on create, so it cannot put it back.
+    portal_url = f"https://{branch_name}.{ui_amplify_app.default_domain}"
+    user_pool.node.default_child.admin_create_user_config = _cognito.CfnUserPool.AdminCreateUserConfigProperty(
+        allow_admin_create_user_only=True,
+        invite_message_template=_cognito.CfnUserPool.InviteMessageTemplateProperty(
+            email_subject="Welcome to the video understanding solution",
+            email_message=f"Hello {{username}}, welcome to video understanding solution. Your temporary password is {{####}}  The video understanding portal will be at {portal_url}",
+            sms_message=f"Hello {{username}}. Temporary password is {{####}}  The video understanding portal will be at {portal_url}",
+        ),
+    )
+
     cognito_user_setup_custom_resource = CustomResource(
         scope=self,
         id=f"CognitoUserSetupCR",
@@ -93,6 +109,6 @@ def create_admin_user(
         properties={
             "user_pool_id": user_pool.user_pool_id,
             "admin_email_address": admin_email_address,
-            "url": f"https://{branch_name}.{ui_amplify_app.default_domain}"
+            "url": portal_url
         }
     )

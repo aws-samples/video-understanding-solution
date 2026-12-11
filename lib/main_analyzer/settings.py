@@ -1,18 +1,14 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Configuration from the ECS task environment, AWS clients and the database session shared by the analyzer modules."""
-import os, time, json, copy, math, re, io
-from abc import ABC, abstractmethod
-import boto3, botocore
-from botocore.config import Config
-from sqlalchemy import create_engine, Column, DateTime, String, Text, Integer, func, ForeignKey, update
-from sqlalchemy.orm import mapped_column, sessionmaker,  declarative_base
-from pgvector.sqlalchemy import Vector
-from typing import Union, Self
-import cv2
-import base64
-from PIL import Image
-import concurrent.futures
-from multiprocessing import Pool
+import os, json
 import logging
+
+import boto3
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import URL
+from sqlalchemy.orm import sessionmaker, declarative_base
 
 # Set up logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(threadName)s - %(message)s')
@@ -51,11 +47,17 @@ transcription_enabled = True if os.environ[CONFIG_TRANSCRIPTION_ENABLED] == "1" 
 
 ssm_parameter_name = os.environ['CONFIG_PARAMETER_NAME']
 
-credentials = json.loads(secrets_manager.get_secret_value(SecretId=secret_name)["SecretString"])
-username = credentials["username"]
-password = credentials["password"]
+# The login is not part of the URL: it is read from the secret for each new connection (below).
+engine = create_engine(URL.create("postgresql+psycopg2", host=writer_endpoint, port=5432, database=database_name))
 
-engine = create_engine(f'postgresql://{username}:{password}@{writer_endpoint}:5432/{database_name}')
+
+@event.listens_for(engine, "do_connect")
+def use_current_credentials(dialect, connection_record, cargs, cparams):
+    # The analyzer first connects when it stores the results, at the end of a long analysis, so the
+    # password is read then rather than at start-up, in case the 30-day rotation ran in between.
+    credentials = json.loads(secrets_manager.get_secret_value(SecretId=secret_name)["SecretString"])
+    cparams["user"] = credentials["username"]
+    cparams["password"] = credentials["password"]
 Base = declarative_base()
 
 Session = sessionmaker(bind=engine)  

@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Web UI build (CodeBuild), deployment pipeline and Amplify hosting."""
 import os
 
@@ -51,12 +54,15 @@ def create_web_ui(
 
     ui_artifacts_bucket.add_to_resource_policy(
         _iam.PolicyStatement(
-            actions=["s3:*"],
+            # Amplify lists and reads the built UI under a prefix of this bucket to deploy it (a BUCKET_PREFIX
+            # deployment needs only these two actions), and only for an app in this account.
+            actions=["s3:GetObject", "s3:ListBucket"],
             resources=[
                 ui_artifacts_bucket.bucket_arn,
                 f"{ui_artifacts_bucket.bucket_arn}/*"
             ],
-            principals=[_iam.ServicePrincipal("amplify.amazonaws.com")]
+            principals=[_iam.ServicePrincipal("amplify.amazonaws.com")],
+            conditions={"StringEquals": {"aws:SourceAccount": aws_account_id}}
         )
     )
 
@@ -67,6 +73,9 @@ def create_web_ui(
         build_spec = _codebuild.BuildSpec.from_object({
             "version": "0.2",
             "phases": {
+                "install": {
+                    "runtime-versions": {"nodejs": "20"}
+                },
                 "pre_build": {
                     "commands": [
                         'node -e "console.log(\'Currently running Node.js \' + process.version)"',
@@ -75,22 +84,22 @@ def create_web_ui(
                 },
                 "build": {
                     "commands": [
-                        'sed -i "s/PLACEHOLDER_REGION/$REGION/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_COGNITO_REGION/$REGION/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_IDENTITY_POOL_ID/$AMPLIFY_IDENTITYPOOL_ID/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_USER_POOL_ID/$AMPLIFY_USERPOOL_ID/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_USER_POOL_WEB_CLIENT_ID/$AMPLIFY_WEBCLIENT_ID/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_BUCKET_NAME/$BUCKET_NAME/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_FAST_MODEL_ID/$FAST_MODEL_ID/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_BALANCED_MODEL_ID/$BALANCED_MODEL_ID/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_RAW_FOLDER/$RAW_FOLDER/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_VIDEO_SCRIPT_FOLDER/$VIDEO_SCRIPT_FOLDER/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_VIDEO_CAPTION_FOLDER/$VIDEO_CAPTION_FOLDER/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_TRANSCRIPTION_FOLDER/$TRANSCRIPTION_FOLDER/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_ENTITY_SENTIMENT_FOLDER/$ENTITY_SENTIMENT_FOLDER/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_SUMMARY_FOLDER/$SUMMARY_FOLDER/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_REST_API_URL/$REST_API_URL/g" ./src/aws-exports.js',
-                        'sed -i "s/PLACEHOLDER_VIDEOS_API_RESOURCE/$VIDEOS_API_RESOURCE/g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_REGION|$REGION|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_COGNITO_REGION|$REGION|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_IDENTITY_POOL_ID|$AMPLIFY_IDENTITYPOOL_ID|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_USER_POOL_ID|$AMPLIFY_USERPOOL_ID|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_USER_POOL_WEB_CLIENT_ID|$AMPLIFY_WEBCLIENT_ID|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_BUCKET_NAME|$BUCKET_NAME|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_FAST_MODEL_ID|$FAST_MODEL_ID|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_BALANCED_MODEL_ID|$BALANCED_MODEL_ID|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_RAW_FOLDER|$RAW_FOLDER|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_VIDEO_SCRIPT_FOLDER|$VIDEO_SCRIPT_FOLDER|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_VIDEO_CAPTION_FOLDER|$VIDEO_CAPTION_FOLDER|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_TRANSCRIPTION_FOLDER|$TRANSCRIPTION_FOLDER|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_ENTITY_SENTIMENT_FOLDER|$ENTITY_SENTIMENT_FOLDER|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_SUMMARY_FOLDER|$SUMMARY_FOLDER|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_REST_API_URL|$REST_API_URL|g" ./src/aws-exports.js',
+                        'sed -i "s|PLACEHOLDER_VIDEOS_API_RESOURCE|$VIDEOS_API_RESOURCE|g" ./src/aws-exports.js',
                         "npm run build"
                     ]
                 }
@@ -113,25 +122,25 @@ def create_web_ui(
             "RAW_FOLDER": _codebuild.BuildEnvironmentVariable(value=raw_folder),
             "VIDEO_SCRIPT_FOLDER": _codebuild.BuildEnvironmentVariable(value=video_script_folder),
             "VIDEO_CAPTION_FOLDER": _codebuild.BuildEnvironmentVariable(value=video_caption_folder),
-            "TRANSCRIPTION_FOLDER": _codebuild.BuildEnvironmentVariable(value=transcription_folder.replace("/","\/")),
+            "TRANSCRIPTION_FOLDER": _codebuild.BuildEnvironmentVariable(value=transcription_folder),
             "ENTITY_SENTIMENT_FOLDER": _codebuild.BuildEnvironmentVariable(value=entity_sentiment_folder),
             "SUMMARY_FOLDER": _codebuild.BuildEnvironmentVariable(value=summary_folder),
-            "REST_API_URL": _codebuild.BuildEnvironmentVariable(value=self.rest_api_url.replace("/","\/")),
+            "REST_API_URL": _codebuild.BuildEnvironmentVariable(value=self.rest_api_url),
             "VIDEOS_API_RESOURCE": _codebuild.BuildEnvironmentVariable(value=videos_api_resource)
         }
     )
 
     # Suppress cdk_nag rule to allow * in the CodeBuild role
     NagSuppressions.add_resource_suppressions(build_project, [
-        { "id": 'AwsSolutions-IAM5', "reason": 'Allow to use * in the IAM policies for the default CodeBuild role.'}
+        { "id": 'AwsSolutions-IAM5', "reason": 'The default CodeBuild role CDK generates: its log groups and report groups use the project name with a :* or -* suffix, and its S3 actions are limited to the pipeline artifacts bucket.'}
     ], True)
      # Suppress cdk_nag rule to allow using default S3 encryption on the build arfifact rather than using custom KMS key
     NagSuppressions.add_resource_suppressions(build_project, [
-        { "id": 'AwsSolutions-CB4', "reason": 'allow using default S3 encryption on the build arfifact rather than using custom KMS key.'}
+        { "id": 'AwsSolutions-CB4', "reason": 'The build artifact is the public web UI bundle, so the artifacts bucket uses S3 managed encryption rather than a customer managed KMS key.'}
     ], True)
 
     ui_amplify_app = _amplify.App(self, "VideoUnderstandingSolutionUIApp")
-    master_branch = ui_amplify_app.add_branch(branch_name)
+    main_branch = ui_amplify_app.add_branch(branch_name)
 
     amplify_deploy_role = _iam.Role(
         self, "AmplifyDeployRole",
@@ -144,7 +153,7 @@ def create_web_ui(
                             "amplify:StartDeployment",
                         ],
                         resources=[
-                            f"arn:aws:amplify:{aws_region}:{aws_account_id}:apps/{ui_amplify_app.app_id}/branches/{master_branch.branch_name}/*",
+                            f"arn:aws:amplify:{aws_region}:{aws_account_id}:apps/{ui_amplify_app.app_id}/branches/{main_branch.branch_name}/*",
                         ]
                     )
                 ]
@@ -153,13 +162,9 @@ def create_web_ui(
                 statements=[
                     _iam.PolicyStatement(
                         actions=[
-                            "s3:PutObject",
-                            "s3:GetObjectAcl",
+                            # The function only points Amplify at the build output; it never writes to the bucket.
                             "s3:GetObject",
-                            "s3:PutObjectVersionAcl",
-                            "s3:ListBucket",
-                            "s3:DeleteObject",
-                            "s3:PutObjectAcl"
+                            "s3:ListBucket"
                         ],
                         resources=[
                             f"{ui_artifacts_bucket.bucket_arn}/*",
@@ -171,11 +176,16 @@ def create_web_ui(
             "CallCodePipeline": _iam.PolicyDocument(
                 statements=[
                     _iam.PolicyStatement(
+                        # The pipeline's Lambda invoke action grants the job result actions on "*": they have
+                        # no resource-level permissions (Service Authorization Reference). This keeps them
+                        # to this deployment's region.
+                        effect=_iam.Effect.DENY,
                         actions=[
                             "codepipeline:PutJobSuccessResult",
                             "codepipeline:PutJobFailureResult"
                         ],
-                        resources=["*"]
+                        resources=["*"],
+                        conditions={"StringNotEquals": {"aws:RequestedRegion": aws_region}},
                     )
                 ]
             ),
@@ -188,17 +198,17 @@ def create_web_ui(
     NagSuppressions.add_resource_suppressions(amplify_deploy_role, [
         {
             "id": "AwsSolutions-IAM5", 
-            "reason": "Amplify deploy requires access to all branches",
+            "reason": "amplify:StartDeployment is limited to the main branch of this app; the /* covers its deployment jobs, whose IDs are created at deploy time. The CodePipeline job result actions have no resource-level permissions, so they use * and a Deny keeps them to this region.",
         }
     ])
 
     amplify_deploy_function = _lambda.Function(
         self, "AmplifyDeployFunction",
-        runtime=_lambda.Runtime.PYTHON_3_13,
+        runtime=_lambda.Runtime.PYTHON_3_15,
         handler="index.handler",
         code=_lambda.Code.from_asset('./lib/amplify_deploy_lambda',
             bundling= BundlingOptions(
-            image= _lambda.Runtime.PYTHON_3_13.bundling_image,
+            image= _lambda.Runtime.PYTHON_3_15.bundling_image,
             command= [
                 'bash',
                 '-c',

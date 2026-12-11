@@ -1,4 +1,4 @@
-FROM --platform=linux/amd64 python:3.12
+FROM --platform=linux/amd64 public.ecr.aws/docker/library/python:3.12
 RUN apt-get update && apt-get install ffmpeg libsm6 libxext6  -y
 RUN addgroup --system vusgroup && adduser --system vususer --ingroup vusgroup --home /vus
 USER vususer

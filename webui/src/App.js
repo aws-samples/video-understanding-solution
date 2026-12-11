@@ -1,3 +1,6 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: MIT-0
+
 import "./App.css";
 import "@aws-amplify/ui-react/styles.css";
 import { VideoTable } from "./VideoTable/VideoTable";
@@ -19,6 +22,7 @@ import Container from "react-bootstrap/Container";
 import Row from "react-bootstrap/Row";
 import Col from "react-bootstrap/Col";
 import Navbar from "react-bootstrap/Navbar";
+import Button from "react-bootstrap/Button";
 import { useEffect, useState } from "react";
 
 Amplify.configure({
@@ -88,6 +92,7 @@ function App({ signOut, user }: WithAuthenticatorProps) {
       <Navbar expand="lg" className="bg-body-tertiary">
         <Container>
           <Navbar.Brand href="#">Video Understanding Solution</Navbar.Brand>
+          <Button variant="outline-secondary" size="sm" onClick={signOut}>Sign out</Button>
         </Container>
       </Navbar>
       <Container id="VideoTableContainer">

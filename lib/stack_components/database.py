@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Aurora PostgreSQL Serverless v2 with pgvector, its secret and the schema setup."""
 import json
 
@@ -102,7 +105,7 @@ def create_database(
     aurora_cluster = _rds.DatabaseCluster(self, f"{construct_id}AuroraDatabase",
       credentials= aurora_cluster_credentials,
       iam_authentication=True,
-      engine= _rds.DatabaseClusterEngine.aurora_postgres(version=_rds.AuroraPostgresEngineVersion.VER_15_5),
+      engine= _rds.DatabaseClusterEngine.aurora_postgres(version=_rds.AuroraPostgresEngineVersion.VER_15_17),
       writer=_rds.ClusterInstance.serverless_v2("writer"),
       readers=[
         _rds.ClusterInstance.serverless_v2("reader1",  scale_with_writer=True),
@@ -123,11 +126,11 @@ def create_database(
     # Lambda for setting up database
     db_setup_event_handler = _lambda.Function(self, "DatabaseSetupHandler",
         function_name=f"{construct_id}-DatabaseSetupHandler",
-        runtime=_lambda.Runtime.PYTHON_3_13,
+        runtime=_lambda.Runtime.PYTHON_3_15,
         timeout=Duration.minutes(15),
         code=_lambda.Code.from_asset('./lib/db_setup_lambda',
             bundling= BundlingOptions(
-              image= _lambda.Runtime.PYTHON_3_13.bundling_image,
+              image= _lambda.Runtime.PYTHON_3_15.bundling_image,
               command= [
                 'bash',
                 '-c',

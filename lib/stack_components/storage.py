@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Configuration parameter, video bucket and the EventBridge rule for new uploads."""
 import json
 

@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """Preprocessing Lambda, Rekognition and Transcribe steps, ECS analyzer task and the Step Functions workflow."""
 from aws_cdk import (
     aws_iam as _iam,
@@ -30,6 +33,7 @@ def create_video_pipeline(
     aurora_cluster_secret,
     aws_account_id,
     aws_region,
+    bedrock_invoke_statements,
     configuration_parameters_ssm,
     new_video_uploaded_rule,
     private_with_egress_subnets,
@@ -76,10 +80,10 @@ def create_video_pipeline(
     preprocessing_lambda = _lambda.Function(self, "PreprocessingLambda",
         function_name=f"{construct_id}-preprocessing",
         handler='index.handler',
-        runtime=_lambda.Runtime.PYTHON_3_13,
+        runtime=_lambda.Runtime.PYTHON_3_15,
         code=_lambda.Code.from_asset('./lib/preprocessing_lambda', 
             bundling= BundlingOptions(
-                image= _lambda.Runtime.PYTHON_3_13.bundling_image,
+                image= _lambda.Runtime.PYTHON_3_15.bundling_image,
                 command= [
                 'bash',
                 '-c',
@@ -115,7 +119,8 @@ def create_video_pipeline(
     )
 
     preprocessing_task = _sfn_tasks.LambdaInvoke(self, "CallPreprocessingLambda",
-        lambda_function=preprocessing_lambda,
+        # Call the alias, which has the provisioned concurrency, not $LATEST.
+        lambda_function=preprocessing_lambda_alias,
         result_path="$.preprocessingResult",
     )
 
@@ -190,6 +195,7 @@ def create_video_pipeline(
                 "MediaFileUri.$": f"States.Format('s3://{video_bucket_s3.bucket_name}/{{}}', $.videoS3Path)"
             },
             "TranscriptionJobName.$": "$.eventId",
+            # QuickTime (.mov) uses the same container as MP4, and Transcribe completes these jobs too.
             "MediaFormat": "mp4",
             "OutputBucketName": video_bucket_s3.bucket_name,
             "OutputKey.$": f"States.Format('{transcription_root_folder}/{{}}.txt', $.videoS3Path)",
@@ -200,7 +206,7 @@ def create_video_pipeline(
             "IdentifyMultipleLanguages": True
         },
         result_path="$.startTranscriptionResult",
-        iam_resources=["*"],
+        iam_resources=[f"arn:aws:transcribe:{aws_region}:{aws_account_id}:transcription-job/*"],
         additional_iam_statements=[
             _iam.PolicyStatement(
                 actions=["s3:GetObject", "s3:ListBucket"], 
@@ -255,8 +261,15 @@ def create_video_pipeline(
     start_transcription_choice.when(_sfn.Condition.string_equals(f"$.preprocessingResult.Payload.body.{CONFIG_TRANSCRIPTION_ENABLED}", "1"), start_transcription_job_sfn_task).otherwise(transcription_skipped)
     parallel_sfn = parallel_sfn.branch(start_transcription_choice)
 
-    # Chain parallel task after preprocessing lambda
-    preprocessing_task.next(parallel_sfn)
+    # Chain parallel task after preprocessing lambda. A file that is not a supported video ends the
+    # run with a clear error instead of a JSONPath error in the choices above.
+    unsupported_video = _sfn.Fail(self, "Unsupported video file",
+        error="UnsupportedVideoFile", cause="Only .mp4 and .mov videos are analyzed.")
+    supported_video_choice = _sfn.Choice(self, "SupportedVideoChoice")
+    supported_video_choice.when(
+        _sfn.Condition.number_equals("$.preprocessingResult.Payload.statusCode", 400), unsupported_video
+    ).otherwise(parallel_sfn)
+    preprocessing_task.next(supported_video_choice)
 
     # Role for the main video analysis ECS task execution
     main_analyzer_execution_role = _iam.Role(
@@ -267,9 +280,13 @@ def create_video_pipeline(
         inline_policies={
             "AllowECRAndLogsAccessPolicy": _iam.PolicyDocument(
                 statements=[
+                    # ContainerImage.from_docker_image_asset below grants ecr:GetAuthorizationToken (it has no
+                    # resource-level permissions, so it is "*").
+                    # Image pulls are granted on the analyzer image repository only, by
+                    # ContainerImage.from_docker_image_asset below.
                     _iam.PolicyStatement(
-                        actions=["ecr:GetAuthorizationToken", "ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer", "ecr:BatchGetImage", "logs:CreateLogStream", "logs:PutLogEvents"],
-                        resources=["*"],
+                        actions=["logs:CreateLogStream", "logs:PutLogEvents"],
+                        resources=[f"arn:aws:logs:{aws_region}:{aws_account_id}:log-group:{construct_id}-analyzer:*"],
                         effect=_iam.Effect.ALLOW,
                     ),
                 ]
@@ -286,19 +303,18 @@ def create_video_pipeline(
         inline_policies={
             "MainAnalyzerPolicy": _iam.PolicyDocument(
                 statements=[
-                    _iam.PolicyStatement(
-                        actions=["bedrock:InvokeModel"],
-                        resources=[f"arn:aws:bedrock:{aws_region}::foundation-model/*"],
-                        effect=_iam.Effect.ALLOW,
-                    ),
+                    *bedrock_invoke_statements(["bedrock:InvokeModel"]),
                     _iam.PolicyStatement(
                         actions=["bedrock:GetPrompt"],
-                        resources=[f"*"],
+                        resources=[f"arn:aws:bedrock:{aws_region}:{aws_account_id}:prompt/*"],
                         effect=_iam.Effect.ALLOW,
                     ),
                     _iam.PolicyStatement(
-                        actions=["rekognition:GetLabelDetection", "rekognition:GetTextDetection", "rekognition:RecognizeCelebrities", "rekognition:DetectFaces"],
+                        # These Rekognition actions have no resource-level permissions (Service Authorization
+                        # Reference), so "*" is required. The condition keeps them to this deployment's region.
+                        actions=["rekognition:GetLabelDetection", "rekognition:RecognizeCelebrities", "rekognition:DetectFaces"],
                         resources=["*"],
+                        conditions={"StringEquals": {"aws:RequestedRegion": aws_region}},
                         effect=_iam.Effect.ALLOW,
                     ),
                     _iam.PolicyStatement(
@@ -353,7 +369,7 @@ def create_video_pipeline(
         cluster_name=f"{construct_id}-ecs-cluster",
         enable_fargate_capacity_providers=True,
         vpc=vpc,
-        container_insights=True
+        container_insights_v2=_ecs.ContainerInsights.ENABLED
     )
 
     # Task definition for main analyzer
@@ -390,7 +406,7 @@ def create_video_pipeline(
         integration_pattern=_sfn.IntegrationPattern.RUN_JOB,
         cluster=ecs_cluster,
         task_definition=analyzer_task_definition,
-        assign_public_ip=True,
+        assign_public_ip=False,  # private subnets; outbound traffic goes through the NAT gateway
         launch_target=_sfn_tasks.EcsFargateLaunchTarget(
             platform_version=_ecs.FargatePlatformVersion.VERSION1_4
         ),
@@ -451,6 +467,15 @@ def create_video_pipeline(
     )
     video_analysis_sfn.add_to_role_policy(ecs_run_task_policy)
 
+    # Rekognition label detection has no resource-level permissions, so the tasks above need "*".
+    # This keeps those calls in the deployment region.
+    video_analysis_sfn.add_to_role_policy(_iam.PolicyStatement(
+        effect=_iam.Effect.DENY,
+        actions=["rekognition:StartLabelDetection", "rekognition:GetLabelDetection"],
+        resources=["*"],
+        conditions={"StringNotEquals": {"aws:RequestedRegion": aws_region}},
+    ))
+
     # Suppress cdk_nag rule for using * in IAM since the file name of the videos on S3 can be various.
     NagSuppressions.add_resource_suppressions(video_analysis_sfn, [
         { "id": 'AwsSolutions-IAM5', "reason": 'This is providing access to videos on S3 for AWS AI services and since the file name can vary, we need <Arn>/* in the IAM policy.'}
@@ -468,7 +493,7 @@ def create_video_pipeline(
                             "states:StartExecution",
                         ],
                         resources=[
-                            f"arn:aws:states:::execution/{video_analysis_sfn.state_machine_name}"
+                            video_analysis_sfn.state_machine_arn
                         ],
                         effect=_iam.Effect.ALLOW,
                     )
