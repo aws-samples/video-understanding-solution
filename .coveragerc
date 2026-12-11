@@ -1,0 +1,10 @@
+[run]
+source = lib
+branch = true
+
+[report]
+show_missing = true
+fail_under = 100
+exclude_also =
+    @abstractmethod
+    if __name__ == .__main__.:

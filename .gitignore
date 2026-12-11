@@ -37,3 +37,10 @@ banditreport.txt
 semgrepreport.txt
 semgreplog.txt
 npmauditreport.json
+tests/e2e/.cache/
+*.mp4
+*.MP4
+*.mov
+*.MOV
+.coverage
+webui/coverage/
