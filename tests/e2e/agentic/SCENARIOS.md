@@ -7,7 +7,8 @@ reports PASS or FAIL per scenario with the page text or a screenshot as evidence
 
 ## Setup
 
-1. Deploy the stack (see the README) and note the `web_portal_url` and `bucket_name` outputs.
+1. Deploy the stack (see the README) and note the `webportalurl` and `bucketname` outputs
+   (`web_portal_url` and `bucket_name` below).
 2. Download the test video: `python tests/e2e/fetch_test_video.py`. It prints the local path.
    Video: "Sintel" trailer, (c) Blender Foundation | durian.blender.org, licensed CC BY 3.0. It is never committed.
 3. Create a temporary user with a known password and TOTP secret:

@@ -37,6 +37,9 @@ def stack_outputs(stack_name=STACK_NAME):
     cfn = _session().client("cloudformation")
     stack = cfn.describe_stacks(StackName=stack_name)["Stacks"][0]
     outputs = {o["OutputKey"]: o["OutputValue"] for o in stack.get("Outputs", [])}
+    # CDK drops the underscore from an output's ID, so the stack's "bucket_name" output is named "bucketname".
+    for name in ("bucket_name", "web_portal_url"):
+        outputs[name] = outputs[name.replace("_", "")]
     resources = {}
     for page in cfn.get_paginator("list_stack_resources").paginate(StackName=stack_name):
         for r in page["StackResourceSummaries"]:
